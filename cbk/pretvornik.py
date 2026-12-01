@@ -6562,6 +6562,10 @@ def build_idx_by_gvaop(ws, max_row=200):
     vrstice, ki nimajo svoje AOP kode v stolpcu A (prikazano kot '/'), a imajo unikatno
     GVAOP oznako v stolpcu B in predstavljajo seštevek/razliko dveh drugih AOP postavk."""
     idx = {}
+    # POMEMBNO: iter_rows(max_row=...) preko dejanskega obsega lista USTVARI prazne celice/vrstice
+    # in raztegne dimension (A1:M113 -> A1:M200); CBK/HIBIS uvoz (tab_dm_xls_gtmp) potem javi
+    # HIB-PR-494. Zato nikoli ne beremo preko ws.max_row.
+    max_row = min(max_row, ws.max_row)
     for row in ws.iter_rows(min_row=12, max_row=max_row):
         b = row[1].value
         if b is None:
@@ -6674,6 +6678,7 @@ def export_excel(result, output_path):
 
     shutil.copy2(tmpl, output_path)
     wb = openpyxl.load_workbook(output_path)
+    _tmpl_rows = {"BS": wb["BS"].max_row, "IPI": wb["IPI"].max_row}   # obseg templata (brez ustvarjenih praznih vrstic)
     c = result.company
 
     def _as_int_or_original(v):
@@ -6762,6 +6767,11 @@ def export_excel(result, output_path):
                 ws2.cell(row, 4).value = val
                 ipi_n += 1
 
+    for _ws, _lim in ((ws, _tmpl_rows["BS"]), (ws2, _tmpl_rows["IPI"])):
+        for _key in [k for k in _ws._cells if k[0] > _lim]:
+            _cell = _ws._cells[_key]
+            if _cell.value is None:
+                del _ws._cells[_key]
     wb.save(output_path)
     return bs_n, ipi_n
 
