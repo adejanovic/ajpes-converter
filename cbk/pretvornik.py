@@ -6666,13 +6666,15 @@ def _inline_to_shared_strings(xlsx_path):
     with zipfile.ZipFile(xlsx_path) as zin:
         items = {n: zin.read(n) for n in zin.namelist()}
         order = list(zin.namelist())
-    if "xl/sharedStrings.xml" in items:
-        return
     table, index, total = [], {}, 0
+    _has_ss = "xl/sharedStrings.xml" in items
     for name in sorted(n for n in items if re.match(r"xl/worksheets/sheet\d+\.xml$", n)):
         root = ET.fromstring(items[name])
         for c in root.iter("{%s}c" % NS):
-            if c.get("t") != "inlineStr":
+            if c.get("t") == "n":
+                del c.attrib["t"]          # Excel ne zapisuje t="n" (privzeta vrsta); prazne celice naj ostanejo brez tipa
+                continue
+            if c.get("t") != "inlineStr" or _has_ss:
                 continue
             is_el = c.find("{%s}is" % NS)
             text = "".join(t.text or "" for t in is_el.iter("{%s}t" % NS)) if is_el is not None else ""
@@ -6684,6 +6686,13 @@ def _inline_to_shared_strings(xlsx_path):
                 c.remove(is_el)
             v = ET.SubElement(c, "{%s}v" % NS); v.text = str(index[text])
         items[name] = b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + ET.tostring(root, encoding="utf-8")
+    if _has_ss:
+        tmp = str(xlsx_path) + ".tmp"
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+            for n in order:
+                zout.writestr(n, items[n])
+        os.replace(tmp, xlsx_path)
+        return
     from xml.sax.saxutils import escape
     sst = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
            '<sst xmlns="%s" count="%d" uniqueCount="%d">' % (NS, total, len(table))
