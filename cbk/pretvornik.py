@@ -6654,6 +6654,55 @@ def _months_in_period(period_from, period_to):
         return None
 
 
+def _inline_to_shared_strings(xlsx_path):
+    """openpyxl 3.1 zapisuje besedila kot inlineStr; Excel (in CBK/HIBIS uvoz) pričakuje
+    tabelo skupnih nizov (xl/sharedStrings.xml). Pretvori datoteko v obliko, kot jo shrani Excel.
+    Vrednosti in stili celic ostanejo nespremenjeni."""
+    import zipfile, io
+    import xml.etree.ElementTree as ET
+    NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ET.register_namespace("", NS)
+    ET.register_namespace("r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships")
+    with zipfile.ZipFile(xlsx_path) as zin:
+        items = {n: zin.read(n) for n in zin.namelist()}
+        order = list(zin.namelist())
+    if "xl/sharedStrings.xml" in items:
+        return
+    table, index, total = [], {}, 0
+    for name in sorted(n for n in items if re.match(r"xl/worksheets/sheet\d+\.xml$", n)):
+        root = ET.fromstring(items[name])
+        for c in root.iter("{%s}c" % NS):
+            if c.get("t") != "inlineStr":
+                continue
+            is_el = c.find("{%s}is" % NS)
+            text = "".join(t.text or "" for t in is_el.iter("{%s}t" % NS)) if is_el is not None else ""
+            if text not in index:
+                index[text] = len(table); table.append(text)
+            total += 1
+            c.set("t", "s")
+            if is_el is not None:
+                c.remove(is_el)
+            v = ET.SubElement(c, "{%s}v" % NS); v.text = str(index[text])
+        items[name] = b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + ET.tostring(root, encoding="utf-8")
+    from xml.sax.saxutils import escape
+    sst = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+           '<sst xmlns="%s" count="%d" uniqueCount="%d">' % (NS, total, len(table))
+           + "".join('<si><t xml:space="preserve">%s</t></si>' % escape(t) for t in table) + '</sst>')
+    items["xl/sharedStrings.xml"] = sst.encode("utf-8"); order.append("xl/sharedStrings.xml")
+    ct = items["[Content_Types].xml"].decode("utf-8")
+    ct = ct.replace("</Types>", '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>')
+    items["[Content_Types].xml"] = ct.encode("utf-8")
+    rels = items["xl/_rels/workbook.xml.rels"].decode("utf-8")
+    ids = [int(x) for x in re.findall(r'Id="rId(\d+)"', rels)]
+    rels = rels.replace("</Relationships>", '<Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml" Id="rId%d"/></Relationships>' % (max(ids) + 1))
+    items["xl/_rels/workbook.xml.rels"] = rels.encode("utf-8")
+    tmp = str(xlsx_path) + ".tmp"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+        for n in order:
+            zout.writestr(n, items[n])
+    os.replace(tmp, xlsx_path)
+
+
 def export_excel(result, output_path):
     """
     Export v CBK template.
@@ -6773,6 +6822,7 @@ def export_excel(result, output_path):
             if _cell.value is None:
                 del _ws._cells[_key]
     wb.save(output_path)
+    _inline_to_shared_strings(output_path)
     return bs_n, ipi_n
 
 # ── HTML ──────────────────────────────────────────────────────────────────────
