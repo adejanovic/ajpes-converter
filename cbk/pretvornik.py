@@ -2746,6 +2746,8 @@ def parse_xlsx_file(xlsx_path, tip_override=None, tip_subjekta_override=None):
     wb_check = openpyxl.load_workbook(xlsx_path, data_only=True)
     if _is_banke_eur_xlsx(wb_check):
         return parse_banke_eur_xlsx(xlsx_path, tip_override, tip_subjekta_override)
+    if _find_sp_srs_sheets(wb_check) != (None, None):
+        return parse_sp_srs_xlsx(xlsx_path, tip_override, tip_subjekta_override)
     if _find_gd_slash_sheets(wb_check):
         return parse_gd_slash_xlsx(xlsx_path, tip_override, tip_subjekta_override)
     if _find_ajpes_lp_portal_sheet(wb_check):
@@ -2771,6 +2773,119 @@ def parse_xlsx_file(xlsx_path, tip_override=None, tip_subjekta_override=None):
         ws = wb[sheet_name]
         rows_by_sheet[sheet_name] = [tuple(row) for row in ws.iter_rows(values_only=True)]
     return parse_excel_rows(rows_by_sheet, tip_override, tip_subjekta_override, "XLSX")
+
+# ── PARSER: s.p. xlsx "BILANCA STANJA" + "IPIZ" (SRS za samostojne podjetnike, brez AOP kod; npr. BKK, Žiga Bagari s.p.) ──
+# Dva lista: BS (A=postavka, B=tekoče, C=preteklo; datuma v B9/C9) in IPIZ (A=postavka s številko 1.-18.,
+# B=tekoče "01.01.-30.09.2026"). Postavke prepoznamo po BESEDILU in jih zapišemo prek GVAOP oznak
+# s.p. templata (template_sp.xlsx). Vmesnih vsot (kosmati donos, poslovni odhodki, EBIT, dobiček rednega
+# poslovanja) izvor nima - izračunamo jih iz postavk (poslovni izid se mora ujemati z izvornim).
+_SP_SRS_BS = {
+    "sredstva": ("001", "001"), "a. dolgoročna sredstva": ("00101", "002"),
+    "i. neopredmetena sredstva in dolgoročne aktivne časovne razmejitve": ("0010101", "003"),
+    "ii. opredmetena osnovna sredstva": ("0010102", "010"), "iii. naložbene nepremičnine": ("0010104", "018"),
+    "iv. dolgoročne finančne naložbe": ("0010105", "019"), "v. dolgoročne poslovne terjatve": ("001020201", "027"),
+    "b. kratkoročna sredstva": ("00102", "032"),
+    "i. sredstva (skupine za odtujitev) za prodajo": ("0010205", "033"), "ii. zaloge": ("0010201", "034"),
+    "iii. kratkoročne finančne naložbe": ("0010203", "040"), "iv. kratkoročne poslovne terjatve": ("001020202", "048"),
+    "v. denarna sredstva": ("0010204", "052"), "c. kratkoročne aktivne časovne razmejitve": ("00103", "053"),
+    "zunajbilančna sredstva": ("002", "054"),
+    "obveznosti do virov sredstev": ("003", "055"), "a. podjetnikov kapital": ("00301", "056"),
+    "b. rezervacije in dolgoročne pasivne časovne razmejitve": ("00302", "072"),
+    "c. dolgoročne obveznosti": ("0030303", "075"), "i. dolgoročne finančne obveznosti": ("003030301", "076"),
+    "ii. dolgoročne poslovne obveznosti": ("003030302", "080"), "č. kratkoročne obveznosti": ("0030305", "085"),
+    "i. obveznosti, vključene v skupine za odtujitev": ("0030306", "086"),
+    "ii. kratkoročne finančne obveznosti": ("003030501", "087"), "iii. kratkoročne poslovne obveznosti": ("003030502", "091"),
+    "d. kratkoročne pasivne časovne razmejitve": ("00304", "095"), "zunajbilančne obveznosti": ("004", "096"),
+}
+_SP_SRS_IPI = {  # številka postavke -> GVAOP oznaka s.p. templata
+    "1": "050", "2": "051", "3": "052", "4": "053", "5": "055", "6": "056", "7": "057",
+    "8": "058", "9": "062a", "10": "062b", "11": "062c", "12": "064a", "13": "064b", "14": "064c",
+    "15": "068", "16": "069",
+}
+
+def _sp_srs_norm(t):
+    return re.sub(r"\s+", " ", str(t).replace("\xa0", " ")).strip().lower()
+
+def _find_sp_srs_sheets(wb):
+    bs = ipi = None
+    for name in wb.sheetnames:
+        ws = wb[name]
+        labels = [_sp_srs_norm(r[0]) for r in ws.iter_rows(min_row=1, max_row=60, max_col=1, values_only=True) if r and r[0]]
+        if "obveznosti do virov sredstev" in labels and "a. podjetnikov kapital" in labels and "bilanca stanja" in labels:
+            bs = name
+        elif any(l.startswith("17. poslovni izid obračunskega obdobja (podjetnikov dohodek") for l in labels):
+            ipi = name
+    return (bs, ipi) if (bs and ipi) else (None, None)
+
+def parse_sp_srs_xlsx(xlsx_path, tip_override=None, tip_subjekta_override=None):
+    wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+    bs_name, ipi_name = _find_sp_srs_sheets(wb)
+    result = ParseResult(pdf_format="SP_SRS_XLSX")
+    ws_bs, ws_ipi = wb[bs_name], wb[ipi_name]
+    c = CompanyInfo()
+    c.name = str(ws_bs["A1"].value or "").strip()
+    for row in ws_bs.iter_rows(min_row=1, max_row=8, max_col=1, values_only=True):
+        m = re.search(r"Matična številka:\s*(\d+)", str(row[0] or ""))
+        if m:
+            c.registration_number = m.group(1)
+    import datetime as _dt
+    d = None
+    for row in ws_bs.iter_rows(min_row=8, max_row=10, min_col=2, max_col=2, values_only=True):
+        if isinstance(row[0], (_dt.datetime, _dt.date)):
+            d = row[0]
+    if d is not None:
+        c.period_to = f"{d.day}.{d.month}.{d.year}"
+    for row in ws_ipi.iter_rows(min_row=8, max_row=12, min_col=2, max_col=2, values_only=True):
+        m = re.match(r"\s*(\d{1,2})\.(\d{1,2})\.-(\d{1,2})\.(\d{1,2})\.(\d{4})", str(row[0] or ""))
+        if m:
+            c.period_from = f"{int(m.group(1))}.{int(m.group(2))}.{m.group(5)}"
+            if not c.period_to:
+                c.period_to = f"{int(m.group(3))}.{int(m.group(4))}.{m.group(5)}"
+    c.tip_subjekta = "2"
+    result.company = finalize_company(c, tip_override, tip_subjekta_override)
+    result.subject_type = _subject_type_from_tip_subjekta(result.company.tip_subjekta)
+
+    def num(v):
+        return round(float(v), 2) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    for row in ws_bs.iter_rows(min_row=10, values_only=True):
+        key = _sp_srs_norm(row[0]) if row and row[0] else ""
+        if key in _SP_SRS_BS and num(row[1]) is not None:
+            tag, aop = _SP_SRS_BS[key]
+            result.gvaop_data[tag] = num(row[1])
+            result.aop_data[aop] = AopEntry(aop=aop, current_year=num(row[1]), previous_year=num(row[2]) if len(row) > 2 else None)
+
+    raw = {}
+    for row in ws_ipi.iter_rows(min_row=11, values_only=True):
+        m = re.match(r"\s*(\d{1,2})\.\s", str(row[0] or ""))
+        if m and num(row[1]) is not None:
+            raw[m.group(1)] = num(row[1])
+        elif row[0] and _sp_srs_norm(row[0]).startswith("a) amortizacija") and num(row[1]) is not None:
+            raw["amort"] = num(row[1])
+    g = lambda k: raw.get(k) or 0.0
+    r2 = lambda x: round(x, 2)
+    for num_, tag in _SP_SRS_IPI.items():
+        if num_ in raw and tag[:3] not in ("062", "064"):
+            result.gvaop_data[tag] = raw[num_]
+    if "amort" in raw:
+        result.gvaop_data["0570101"] = raw["amort"]
+    kosmati = r2(g("1") + g("2") + g("3") + g("4"))
+    odhodki = r2(g("5") + g("6") + g("7") + g("8"))
+    ebit = r2(kosmati - odhodki)
+    fin_prih = r2(g("9") + g("10") + g("11"))
+    fin_odh = r2(g("12") + g("13") + g("14"))
+    redno = r2(ebit + fin_prih - fin_odh)
+    result.gvaop_data.update({"054": kosmati, "060": odhodki, "06101": ebit, "062": fin_prih,
+                              "064": fin_odh, "067": redno})
+    izid = r2(redno + g("15") - g("16"))
+    result.gvaop_data["071"] = raw["17"] if "17" in raw else izid
+    if "17" in raw and abs(raw["17"] - izid) > 0.005:
+        result.warnings.append(f"Poslovni izid po postavkah ({izid:,.2f}) se ne ujema z izvornim ({raw['17']:,.2f}).")
+    if "18" in raw:
+        result.gvaop_data["090"] = raw["18"]
+        result.aop_data["188"] = AopEntry(aop="188", current_year=raw["18"], previous_year=None)
+    result.warnings.append("Izvor nima razčlenitve podjetnikovega kapitala (I.–VII.) in stroškov dela; vpisani so samo seštevki.")
+    return validate(result)
 
 # ── PARSER: GD_SLASH_XLSX ("IZKAZ POSLOVNEGA IZIDA (GD)/01.01.2026-31.07.2026", npr. Herman & Partnerji LAB) ──
 # En xlsx z dvema listoma: A1 = ime družbe, A2 = naslov "<IZKAZ|BILANCA> ... (GD)/DD.MM.YYYY-DD.MM.YYYY",
