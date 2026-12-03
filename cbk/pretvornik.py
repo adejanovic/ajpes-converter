@@ -2896,8 +2896,20 @@ _GD_SLASH_TITLE_RE = re.compile(r'^\s*(BILANCA\s+STANJA|IZKAZ\s+POSLOVNEGA\s+IZI
 # Varianta istega izvoza: "BILANCA STANJA - samo tekoče leto/DD.MM.YYYY-DD.MM.YYYY" z glavo "Zap." (npr. ALU ZORMAN, xlsx)
 _GD_TEKOCE_TITLE_RE = re.compile(r'^\s*(BILANCA\s+STANJA|IZKAZ\s+POSLOVNEGA\s+IZIDA)\b.*samo\s+tekoče\s+leto\s*/\s*(\d{1,2}\.\d{1,2}\.\d{4})\s*-\s*(\d{1,2}\.\d{1,2}\.\d{4})', re.I)
 
+# Varianta "draft IZKAZ POSLOVNEGA IZIDA - V CELIH/01.01.2026-30.09.2026" (liste ipi/bs, glava "Zap." | postavka | "Vrednost",
+# znesek v stolpcu C; npr. ZVON TRI, EUROLUX). Zahtevamo glavo "Zap." in stolpec "Vrednost", da ne zajamemo drugih izvozov.
+_GD_DRAFT_TITLE_RE = re.compile(r'^\s*(?:draft\s+)?(BILANCA\s+STANJA|IZKAZ\s+POSLOVNEGA\s+IZIDA)\b.*/\s*(\d{1,2}\.\d{1,2}\.\d{4})\s*-\s*(\d{1,2}\.\d{1,2}\.\d{4})\s*$', re.I)
+
 def _gd_title_match(t):
-    return _GD_SLASH_TITLE_RE.match(t) or _GD_TEKOCE_TITLE_RE.match(t)
+    return _GD_SLASH_TITLE_RE.match(t) or _GD_TEKOCE_TITLE_RE.match(t) or _GD_DRAFT_TITLE_RE.match(t)
+
+def _gd_value_col(ws):
+    """Stolpec z zneskom: glava 'Vrednost' v vrstici 4 (sicer stolpec 4 kot doslej)."""
+    for j in range(2, min(ws.max_column, 8) + 1):
+        h = ws.cell(4, j).value
+        if isinstance(h, str) and h.strip().lower() == "vrednost":
+            return j
+    return 4
 
 def _find_gd_slash_sheets(wb):
     """Vrne seznam (ime lista, 'BS'|'IPI') za liste v tem formatu, sicer prazen seznam."""
@@ -2921,12 +2933,15 @@ def parse_gd_slash_xlsx(xlsx_path, tip_override=None, tip_subjekta_override=None
         ws = wb[name]
         if not c.name and isinstance(ws["A1"].value, str):
             c.name = ws["A1"].value.strip()
+            if _GD_DRAFT_TITLE_RE.match(str(ws["A2"].value or "")):
+                c.name = re.sub(r'\s+(19|20)\d{2}\s*$', '', c.name)   # "Zvon tri d.o.o. 2026" -> "Zvon tri d.o.o."
         m = _gd_title_match(ws["A2"].value)
         if m:
             c.period_from, c.period_to = m.group(2), m.group(3)
+        vcol = _gd_value_col(ws)
         for r in range(5, ws.max_row + 1):
             code = ws.cell(r, 1).value
-            val = ws.cell(r, 4).value
+            val = ws.cell(r, vcol).value
             if code is None or val is None:
                 continue
             try:
