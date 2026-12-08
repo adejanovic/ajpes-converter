@@ -4140,9 +4140,20 @@ def parse_label_bs_ipi_xls(xls_path, tip_override=None, tip_subjekta_override=No
     if cisti is not None and vals_bs70 is not None and abs(vals_bs70) != abs(cisti):
         result.warnings.append(f"Čisti izid v bilanci ({vals_bs70}) ≠ čisti izid v IPI ({cisti}).")
     if "001" in vals and "055" in vals and vals["001"] != vals["055"]:
-        result.warnings.append(f"Bilanca ni uravnotežena: SKUPAJ SREDSTVA {vals['001']} ≠ SKUPAJ OBVEZNOSTI DO VIROV SREDSTEV "
-                               f"{vals['055']} (razlika {vals['001'] - vals['055']}, v datoteki je vrstica 'kontrola') - "
-                               "zneski so preneseni, kot so v datoteki.")
+        diff = vals["001"] - vals["055"]
+        # HIBIS zavrne bilanco, kjer SREDSTVA ≠ OBVEZNOSTI DO VIROV SREDSTEV. Razlika v datoteki (vrstica
+        # 'kontrola') izvira iz izračunanega čistega izida (ocenjen davek), zato jo uskladimo na čistem dobičku
+        # in davku iz dobička (IPI ostane notranje skladen: celotni izid - davek = čisti izid).
+        if abs(diff) <= Decimal("1.00") and "070" in vals and "184" in vals:
+            vals["070"] += diff; vals["056"] += diff; vals["055"] += diff
+            vals["186"] += diff; vals["184"] -= diff
+            result.warnings.append(
+                f"Bilanca v datoteki ni bila uravnotežena (SKUPAJ SREDSTVA ≠ OBVEZNOSTI DO VIROV SREDSTEV, razlika {diff} €, "
+                f"vrstica 'kontrola'). Razlika je usklajena na čistem dobičku (AOP 070/186: {vals['070']}) in davku iz dobička "
+                f"(AOP 184: {vals['184']}), ker HIBIS neuravnotežene bilance ne sprejme.")
+        else:
+            result.warnings.append(f"Bilanca ni uravnotežena: SKUPAJ SREDSTVA {vals['001']} ≠ OBVEZNOSTI DO VIROV SREDSTEV "
+                                   f"{vals['055']} (razlika {diff}) - zneski so preneseni, kot so v datoteki.")
     for k, dv in vals.items():
         result.aop_data[k] = AopEntry(aop=k, current_year=float(dv), previous_year=None)
     return validate(result)
