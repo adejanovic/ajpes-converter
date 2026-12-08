@@ -2898,7 +2898,7 @@ _GD_TEKOCE_TITLE_RE = re.compile(r'^\s*(BILANCA\s+STANJA|IZKAZ\s+POSLOVNEGA\s+IZ
 
 # Varianta "draft IZKAZ POSLOVNEGA IZIDA - V CELIH/01.01.2026-30.09.2026" (liste ipi/bs, glava "Zap." | postavka | "Vrednost",
 # znesek v stolpcu C; npr. ZVON TRI, EUROLUX). Zahtevamo glavo "Zap." in stolpec "Vrednost", da ne zajamemo drugih izvozov.
-_GD_DRAFT_TITLE_RE = re.compile(r'^\s*(?:draft\s+)?(BILANCA\s+STANJA|IZKAZ\s+POSLOVNEGA\s+IZIDA)\b.*/\s*(\d{1,2}\.\d{1,2}\.\d{4})\s*-\s*(\d{1,2}\.\d{1,2}\.\d{4})\s*$', re.I)
+_GD_DRAFT_TITLE_RE = re.compile(r'^\s*(?:draft\s+)?(BILANCA\s+STANJA|IZKAZ\s+POSLOV(?:NEGA\s+IZIDA|\.\s*USPEHA|NEGA\s+USPEHA))\b.*/\s*(\d{1,2}\.\d{1,2}\.\d{4})\s*-\s*(\d{1,2}\.\d{1,2}\.\d{4})\s*$', re.I)
 
 def _gd_title_match(t):
     return _GD_SLASH_TITLE_RE.match(t) or _GD_TEKOCE_TITLE_RE.match(t) or _GD_DRAFT_TITLE_RE.match(t)
