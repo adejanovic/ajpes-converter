@@ -3917,6 +3917,9 @@ def parse_xls_file(xls_path, tip_override=None, tip_subjekta_override=None):
     if obr_bs or obr_iu:
         return parse_obracuni_medletni_xls(xls_path, tip_override, tip_subjekta_override)
 
+    if _find_label_bs_ipi_xls(rows_by_sheet) != (None, None):
+        return parse_label_bs_ipi_xls(xls_path, tip_override, tip_subjekta_override)
+
     _gd_sheets = [rows for rows in rows_by_sheet.values() if _is_porocilo_gd_xls(rows)]
     if _gd_sheets:
         return parse_porocilo_gd_xls(_gd_sheets[0], tip_override, tip_subjekta_override, extra_rows=_gd_sheets[1:])
@@ -3941,6 +3944,208 @@ def parse_xls_file(xls_path, tip_override=None, tip_subjekta_override=None):
                     result.warnings.append("Matična številka v datoteki ni navedena - v templatu jo dopolnite ročno.")
                 break
     return result
+
+
+
+# ── PARSER: BS + IPI po NAZIVIH postavk (brez AOP kod), npr. VETERINARSKA POSTAJA ŠMARJE ──
+# Dva lista ("BS dd.mm.yyyy", "IPI dd.mm.yyyy"), stolpca: postavka | znesek. Prvi list se začne z
+# 'Bilanca stanja' (B1 = datum), drugi z 'Izkaz poslovnega izida'. Postavke so poimenovane po AJPES
+# strukturi, zato jih preslikamo na AOP po nazivu (z upoštevanjem sklopa dolgoročno/kratkoročno).
+# Zneski so izračunani (npr. 1823727.1408) - zaokrožimo na cent. Vrstice brez AOP v CBK (marže, EBITDA,
+# konsolidacijski pomožni vrstici, kontrola) se preskočijo.
+_LBL_BS = {
+    "skupaj sredstva": "001", "dolgoročna sredstva": "002", "neopredmetena dolgoročna sredstva": "003",
+    "opredmetena dolgoročna sredstva": "010", "zemljišča": "011", "zgradbe": "012",
+    "proizvajalne naprave in stroji": "013", "druge naprave in oprema": "014", "naložbene nepremičnine": "018",
+    "dolgoročne finančne naložbe": "019", "druge finančne naložbe": "023",
+    "dolgoročne poslovne terjatve": "027", "odložene terjatve za davek": "031",
+    "kratkoročna sredstva": "032", "sredstva za prodajo": "033", "zaloge": "034",
+    "meterial": "035", "material": "035", "nedokončana proizvodnja": "036", "proizvodi": "037",
+    "trgovsko blago": "038", "predujmi za zaloge": "039", "kratkoročne finančne naložbe": "040",
+    "kratkoročne poslovne terjatve": "048", "terjatve do družb v skupini": "049",
+    "terjatve do kupcev": "050", "terjatve do drugih": "051", "denarna sredstva": "052",
+    "kratkoročne aktivne časovne razmejitve": "053",
+    "skupaj obveznosti do virov sredstev": "055", "kapital": "056", "osnovni kapital": "058",
+    "rezerve iz dobička": "061", "presežek iz prevrednotenja": "067",
+    "rezervacije": "073", "dolgoročne obveznosti": "075", "dolgoročne finančne obveznosti": "076",
+    "dolgoročne poslovne obveznosti": "080", "odložene obveznosti za davek": "084",
+    "kratkoročne obveznosti": "085", "obveznosti, vključene v skupine za odtujitev": "086",
+    "kratkoročne finančne obveznosti": "087", "kratkoročne poslovne obveznosti": "091",
+    "obveznosti do družb v skupini": "092", "obveznosti do dobaviteljev": "093",
+    "druge kratkoročne obveznosti": "094", "pasivne časovne razmejitve": "095",
+}
+_LBL_BS_SKIP = {"bilanca stanja", "kontrola", "skupaj ifrs 16 obveznosti", "finančna naložba v vcc",
+                "naložba v vcc (konsolidacija)", "obveznosti iz naslova ifrs 16", "manjšinski deleži"}
+_LBL_IPI = {
+    "čisti prihodki od prodaje": "110", "usredstveni lastni proizvodi": "123", "drugi poslovni prihodki": "125",
+    "poslovni prihodki": "126", "nabavna vrednost prodanega blaga/materiala": "129", "stroški materiala": "130",
+    "stroški storitev": "134", "stroški dela": "139", "amortizacija": "145",
+    "prevred. posl. odhodki (oos in nds)": "146", "prevred. posl. odhodki (obratna sredstva)": "147",
+    "drugi poslovni odhodki": "148", "finančni prihodki": "153", "finančni odhodki": "166",
+    "drugi prihodki": "178", "drugi odhodki": "181", "davek iz dobička": "184", "odloženi davki": "185",
+}
+_LBL_IPI_SKIP = {"izkaz poslovnega izida", "ebit marža", "normalizirana ebitda", "normalizirana ebitda marža",
+                 "profitna marža"}
+
+
+def _lbl_rows(rows):
+    out = []
+    for row in rows:
+        if row and isinstance(row[0], str) and row[0].strip():
+            v = row[1] if len(row) > 1 else ""
+            out.append((row[0].strip(), v))
+    return out
+
+
+def _find_label_bs_ipi_xls(rows_by_sheet):
+    bs = ipi = None
+    for name, rows in rows_by_sheet.items():
+        if len(rows) < 20 or any(len(r) > 3 for r in rows[:30]):
+            continue
+        first = str(rows[0][0]).strip().lower() if rows[0] else ""
+        labels = {str(r[0]).strip().lower() for r in rows if r and isinstance(r[0], str)}
+        if first == "bilanca stanja" and "skupaj sredstva" in labels and "skupaj obveznosti do virov sredstev" in labels:
+            bs = name
+        elif first == "izkaz poslovnega izida" and "čisti prihodki od prodaje" in labels and "poslovni prihodki" in labels:
+            ipi = name
+    return (bs, ipi) if (bs and ipi) else (None, None)
+
+
+def _lbl_cents(v):
+    from decimal import Decimal, ROUND_HALF_UP
+    return Decimal(repr(float(v))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def parse_label_bs_ipi_xls(xls_path, tip_override=None, tip_subjekta_override=None):
+    from decimal import Decimal
+    book = xlrd.open_workbook(str(xls_path))
+    rows_by_sheet = {sh.name: [tuple(sh.cell_value(r, c) for c in range(sh.ncols)) for r in range(sh.nrows)]
+                     for sh in book.sheets()}
+    bs_name, ipi_name = _find_label_bs_ipi_xls(rows_by_sheet)
+    result = ParseResult(pdf_format="LABEL_BS_IPI_XLS")
+    c = CompanyInfo()
+    # datum bilance: B1 lista BS (Excelova serijska številka) ali B1 lista IPI (besedilo dd.mm.yyyy)
+    d_to = None
+    v = rows_by_sheet[bs_name][0][1] if len(rows_by_sheet[bs_name][0]) > 1 else ""
+    if isinstance(v, float) and v > 30000:
+        dt = xlrd.xldate_as_datetime(v, book.datemode)
+        d_to = f"{dt.day}.{dt.month}.{dt.year}"
+    else:
+        v2 = rows_by_sheet[ipi_name][0][1] if len(rows_by_sheet[ipi_name][0]) > 1 else ""
+        m = re.match(r"^\s*(\d{1,2})\.(\d{1,2})\.(\d{4})\s*$", str(v2))
+        if m:
+            d_to = f"{int(m.group(1))}.{int(m.group(2))}.{m.group(3)}"
+    if d_to:
+        c.period_to = d_to
+        c.period_from = f"1.1.{d_to.split('.')[-1]}"
+    result.company = finalize_company(c, tip_override, tip_subjekta_override)
+    result.subject_type = _subject_type_from_tip_subjekta(result.company.tip_subjekta)
+    result.warnings.append("Ta format ne vsebuje imena podjetja in matične številke - vpiši ju ročno.")
+
+    vals = {}          # aop -> Decimal
+    def put(aop, dec):
+        vals[aop] = dec
+
+    # ---- BS ----
+    section = "sredstva"
+    seen_kapres = False
+    comp = {}
+    for label, raw in _lbl_rows(rows_by_sheet[bs_name]):
+        key = label.lower()
+        if key in ("kapital",): section = "kapital"
+        elif key == "rezervacije": section = "rezervacije"
+        elif key == "dolgoročne obveznosti": section = "dolg"
+        elif key == "kratkoročne obveznosti": section = "kratk"
+        elif key == "pasivne časovne razmejitve": section = "pcr"
+        if not isinstance(raw, float):
+            continue
+        dec = _lbl_cents(raw)
+        if key == "obveznosti iz naslova ifrs 16" or key == "manjšinski deleži":
+            if dec != 0:
+                result.warnings.append(f"'{label}' ima znesek {dec} - v CBK templatu ni ustrezne postavke, preveri ročno.")
+            continue
+        if key in _LBL_BS_SKIP:
+            comp[key + ("#" + section)] = dec
+            continue
+        if key == "kapitalske rezerve":
+            if not seen_kapres:
+                seen_kapres = True; put("060", dec)            # vmesna vsota (že z odbitkom konsolidacije)
+            else:
+                comp["kapres_del"] = dec
+            continue
+        if key == "obvznosti do bank" or key == "obveznosti do bank":
+            put("078" if section == "dolg" else "089", dec); continue
+        if key == "ostale obveznosti":
+            put("079" if section == "dolg" else "090", dec); continue
+        if key == "preneseni čisti poslovni izid":
+            put("068" if dec >= 0 else "069", abs(dec)); continue
+        if key == "čisti poslovni izid poslovnega leta":
+            put("070" if dec >= 0 else "071", abs(dec)); continue
+        if key == "rezervacije":
+            put("073", dec); put("072", dec); continue
+        aop = _LBL_BS.get(key)
+        if aop is None:
+            result.warnings.append(f"BS: postavka '{label}' ni prepoznana in je preskočena.")
+            continue
+        put(aop, dec)
+    if "023" in vals:
+        vals["020"] = vals["023"]
+    # kontrola konsolidacijskih vrstic: Kapitalske rezerve (skupaj) = rezerve + naložba v VCC
+    if "kapres_del" in comp and "naložba v vcc (konsolidacija)#kapital" in comp and "060" in vals:
+        if comp["kapres_del"] + comp["naložba v vcc (konsolidacija)#kapital"] != vals["060"]:
+            result.warnings.append("Kapitalske rezerve: vmesna vsota se ne ujema s komponentama v datoteki.")
+    if "060" in vals and vals["060"] < 0:
+        result.warnings.append("Kapitalske rezerve so negativne (v datoteki je odštet konsolidacijski izločitveni znesek "
+                               f"{vals['060']}) - vnesena je vmesna vsota iz datoteke.")
+    if "finančna naložba v vcc#sredstva" in comp:
+        result.warnings.append("Vrstica 'Finančna naložba v VCC' ni vključena v seštevek sredstev (konsolidacijska izločitev) - ni vnesena.")
+
+    # ---- IPI ----
+    ebit = celotni = cisti = None
+    for label, raw in _lbl_rows(rows_by_sheet[ipi_name]):
+        key = label.lower()
+        if key in _LBL_IPI_SKIP or not isinstance(raw, float):
+            continue
+        dec = _lbl_cents(raw)
+        if key == "sprememba vrednosti zalog":
+            if dec > 0: put("121", dec)
+            elif dec < 0: put("122", -dec)
+            continue
+        if key == "izid iz poslovanja (ebit)":
+            ebit = dec; put("151" if dec >= 0 else "152", abs(dec)); continue
+        if key == "celotni poslovni izid":
+            celotni = dec; put("182" if dec >= 0 else "183", abs(dec)); continue
+        if key == "čisti poslovni izid":
+            cisti = dec; put("186" if dec >= 0 else "187", abs(dec)); continue
+        aop = _LBL_IPI.get(key)
+        if aop is None:
+            result.warnings.append(f"IPI: postavka '{label}' ni prepoznana in je preskočena.")
+            continue
+        put(aop, dec)
+    g = lambda k: vals.get(k, Decimal(0))
+    # vmesne vsote, ki jih datoteka nima, a jih CBK template zahteva
+    vals["128"] = g("129") + g("130") + g("134")
+    if any(k in vals for k in ("145", "146", "147")):
+        vals["144"] = g("145") + g("146") + g("147")
+    chk = g("126") - (g("128") + g("139") + g("144") + g("148"))
+    if ebit is not None and chk != ebit:
+        result.warnings.append(f"IPI: poslovni prihodki - poslovni odhodki ({chk}) ≠ izid iz poslovanja v datoteki ({ebit}).")
+    if celotni is not None and (ebit is not None):
+        calc = ebit + g("153") - g("166") + g("178") - g("181")
+        if calc != celotni:
+            result.warnings.append(f"IPI: celotni poslovni izid po seštevanju postavk ({calc}) ≠ v datoteki ({celotni}).")
+    if cisti is not None and celotni is not None and celotni - g("184") - g("185") != cisti:
+        result.warnings.append("IPI: čisti poslovni izid se ne ujema z celotnim izidom in davki.")
+    vals_bs70 = vals.get("070", vals.get("071"))
+    if cisti is not None and vals_bs70 is not None and abs(vals_bs70) != abs(cisti):
+        result.warnings.append(f"Čisti izid v bilanci ({vals_bs70}) ≠ čisti izid v IPI ({cisti}).")
+    if "001" in vals and "055" in vals and vals["001"] != vals["055"]:
+        result.warnings.append(f"Bilanca ni uravnotežena: SKUPAJ SREDSTVA {vals['001']} ≠ SKUPAJ OBVEZNOSTI DO VIROV SREDSTEV "
+                               f"{vals['055']} (razlika {vals['001'] - vals['055']}, v datoteki je vrstica 'kontrola') - "
+                               "zneski so preneseni, kot so v datoteki.")
+    for k, dv in vals.items():
+        result.aop_data[k] = AopEntry(aop=k, current_year=float(dv), previous_year=None)
+    return validate(result)
 
 
 # ── PARSER: AOPCOL format (ima eksplicitno AOP kolono: "Postavka AOP Tekoče leto Preteklo leto") ──
