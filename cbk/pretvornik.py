@@ -575,7 +575,7 @@ def is_scanned_no_text(pages_text):
 def validate(result):
     if not result.company.name and result.pdf_format not in ("GDZADRUGE", "OCR", "OCR_SCAN", "AJPES_NATIVE_XLS", "OBRACUNI_MEDLETNI", "AJPES_MEDLETNI_1COL_XLSX", "XLSX_BANKE_EUR"):
         result.errors.append("Ime podjetja ni najdeno.")
-    if not result.company.registration_number and result.pdf_format not in ("UPR", "GDZADRUGE", "OCR", "OCR_SCAN", "POROCILO_GD", "VIZIJA", "ZAVOD_MEDLETNI", "AJPES_NATIVE_XLS", "URADNI", "OBRACUNI_MEDLETNI", "BS_IPI_AJPES", "AJPES_1COL", "VASCO_AJPES_1COL", "AJPES_ZAP", "PODATKI_AJPES", "AJPES_MEDLETNI_1COL_XLSX", "NOVA_VERZIJA", "TEKOCE_ZAP", "GD_SLASH_XLSX", "XLSX_BANKE_EUR", "PLAN_1COL_PDF", "PODATEK_TEKOCEGA_PDF", "VELE_BIRO_IPI_PDF"):
+    if not result.company.registration_number and result.pdf_format not in ("UPR", "GDZADRUGE", "OCR", "OCR_SCAN", "POROCILO_GD", "VIZIJA", "ZAVOD_MEDLETNI", "AJPES_NATIVE_XLS", "URADNI", "OBRACUNI_MEDLETNI", "BS_IPI_AJPES", "AJPES_1COL", "VASCO_AJPES_1COL", "AJPES_ZAP", "PODATKI_AJPES", "AJPES_MEDLETNI_1COL_XLSX", "NOVA_VERZIJA", "TEKOCE_ZAP", "GD_SLASH_XLSX", "XLSX_BANKE_EUR", "PLAN_1COL_PDF", "PODATEK_TEKOCEGA_PDF", "VELE_BIRO_IPI_PDF", "PODJETJE_OPIS_AOP"):
         result.errors.append("Matična številka ni najdena.")
     # Preveri 001/055 samo če je to BS datoteka (IPI-only je ok brez njiju)
     def _safe_aop_int(k):
@@ -6815,6 +6815,57 @@ def parse_podatki_iz_pdf(pages_text, tip_override=None, tip_subjekta_override=No
     return validate(result)
 
 
+# ── PARSER: izpis iz knjigovodskega programa "Podjetje: … / Opis | AOP | 2026/01-10 | 2025/01-12" ──
+# Stolpca (tekoče obdobje, preteklo obdobje) se ločita po x-položaju številk glede na glavo tabele,
+# ker so pri nekaterih vrsticah prazne celice (npr. samo ena številka v vrstici).
+def _is_podjetje_opis_aop_pdf(pages_text):
+    t = pages_text[0] if pages_text else ""
+    return bool(re.search(r'^Podjetje:\s*\S', t, re.M) and re.search(r'^Opis\s+AOP\s+\d{4}/\d{2}-\d{2}\s+\d{4}/\d{2}-\d{2}', t, re.M)
+                and re.search(r'Obdobje:\s*\d{1,2}\.\d{1,2}\.\d{4}', t))
+
+def parse_podjetje_opis_aop_pdf(pages_text, pages_words, tip_override=None, tip_subjekta_override=None):
+    result = ParseResult(pdf_format="PODJETJE_OPIS_AOP")
+    first = pages_text[0]
+    c = CompanyInfo(); c.tip_subjekta = "1"
+    m = re.search(r'^Podjetje:\s*(.+?)\s*(?:\n|Izkaz poslovnega izida|Bilanca stanja|Datum izpisa|$)', first, re.M)
+    if m: c.name = m.group(1).strip()
+    m = re.search(r'Obdobje:\s*(\d{1,2}\.\d{1,2}\.\d{4})\s*-\s*(\d{1,2}\.\d{1,2}\.\d{4})', first)
+    if m: c.period_from, c.period_to = m.group(1), m.group(2)
+    result.company = finalize_company(c, tip_override, tip_subjekta_override)
+    result.subject_type = _subject_type_from_tip_subjekta(result.company.tip_subjekta)
+    num_re = re.compile(r'^-?\d{1,3}(?:\.\d{3})*,\d{2}$')
+    for words in pages_words:
+        hdr = [w for w in words if re.fullmatch(r'\d{4}/\d{2}-\d{2}', w['text'])]
+        if len(hdr) < 2:
+            continue
+        hdr.sort(key=lambda w: w['x0'])
+        cur_x, prev_x = hdr[0]['x1'], hdr[1]['x1']
+        mid = (cur_x + prev_x) / 2
+        aop_x = [w for w in words if w['text'] == 'AOP' and w['top'] < hdr[0]['top'] + 3]
+        rows = {}
+        for w in words:
+            if w['top'] <= hdr[0]['top'] + 3:
+                continue
+            rows.setdefault(round(w['top']), []).append(w)
+        for top, ws in sorted(rows.items()):
+            ws.sort(key=lambda w: w['x0'])
+            nums = [w for w in ws if num_re.match(w['text']) and w['x1'] > cur_x - 60]
+            aops = [w for w in ws if re.fullmatch(r'\d{3}', w['text']) and w['x1'] < cur_x - 25]
+            if not aops or not nums:
+                continue
+            aop = aops[-1]['text']
+            cur = prev = None
+            for w in nums:
+                if w['x1'] <= mid:
+                    cur = parse_si(w['text'])
+                else:
+                    prev = parse_si(w['text'])
+            if aop in result.aop_data:
+                continue
+            result.aop_data[aop] = AopEntry(aop=aop, current_year=0.0 if cur is None else cur, previous_year=prev)
+    return validate(result)
+
+
 def parse_pdf_file(pdf_path, tip_override=None, tip_subjekta_override=None):
     pages_text = []
     pages_words = []
@@ -6836,6 +6887,8 @@ def parse_pdf_file(pdf_path, tip_override=None, tip_subjekta_override=None):
         return parse_ocr_fallback_format(pdf_path, tip_override, tip_subjekta_override)
     if _is_edavki_ddd_text(pages_text):
         return parse_edavki_ddd_sp_text(pages_text, tip_override, tip_subjekta_override)
+    if _is_podjetje_opis_aop_pdf(pages_text):
+        return parse_podjetje_opis_aop_pdf(pages_text, pages_words, tip_override, tip_subjekta_override)
     fmt = detect_pdf_format(pages_text)
     if fmt == "AOP" and _is_ajpes_modul_pdf(pages_text):
         fmt = "AJPES_MODUL_PDF"
