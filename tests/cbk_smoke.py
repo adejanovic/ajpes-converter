@@ -56,3 +56,32 @@ bad = [(c[1], P._vizija_alias(c[1], c[2], c[0])) for c in cases if P._vizija_ali
 if bad:
     print("CBK: VIZIJA aliasi narobe:", bad); sys.exit(1)
 print("CBK: VIZIJA aliasi v redu")
+
+
+# ── Regresija: prazna celica "Tekočega leta" ne sme prevzeti vrednosti preteklega leta (MIV Servis) ──
+def _test_prazno_tekoce_leto():
+    import openpyxl, tempfile, os, sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+    from cbk import pretvornik as P
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'BS'
+    ws['A2'] = 'Ime družbe oz. podjetnika'; ws['A3'] = 'Test d.o.o.'
+    ws['A5'] = 'Matična številka'; ws['B5'] = '1234567000'
+    ws['A6'] = 'Bilanca stanja na dan 30.9.2026'
+    ws['D8'] = 'AOP'; ws['E8'] = 'Tekočega leta'; ws['F8'] = 'Preteklo leto'
+    rows = [(1, 100, 90), (55, 100, 90), (50, None, 77), (277, 5, 5)]
+    r = 9
+    for aop, cur, prev in rows:
+        ws.cell(r, 4, aop if aop > 99 else f'{aop:03d}'); r += 1
+    ws['D9'] = '001'; ws['E9'] = 100; ws['F9'] = 90
+    ws['D10'] = '055'; ws['E10'] = 100; ws['F10'] = 90
+    ws['D11'] = '050'; ws['F11'] = 77          # prazno tekoče leto, vrednost samo v preteklem
+    ws['D12'] = '277'; ws['E12'] = 5; ws['F12'] = 5   # pomožni AOP > 189
+    f = tempfile.mktemp(suffix='.xlsx'); wb.save(f)
+    res = P.parse_xlsx_file(f, '7', '1'); os.unlink(f)
+    cur = lambda k: (res.aop_data[k].current_year if k in res.aop_data else None)
+    assert cur('001') == 100 and cur('055') == 100, 'napačno branje tekočega leta'
+    assert not cur('050'), 'vrednost preteklega leta je prišla v tekoče leto'
+    assert '277' not in res.aop_data, 'AOP > 189 ne sme v rezultat'
+    print('OK prazno tekoče leto')
+
+_test_prazno_tekoce_leto()

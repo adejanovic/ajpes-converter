@@ -1744,6 +1744,8 @@ def parse_excel_rows(rows_by_sheet, tip_override=None, tip_subjekta_override=Non
                 aop = _aop_from_cell(val)
                 if not aop or aop in seen:
                     continue
+                if int(aop[:3]) > 189:   # predloga CBK ima AOP do 189; višje so pomožni podatki (npr. 'Dod.pod.')
+                    continue
                 # prva numerična vrednost desno od AOP = tekoče leto, naslednja = prejšnje leto
                 nums = []; cols = []
                 for j in range(idx + 1, min(len(row), idx + 5)):
