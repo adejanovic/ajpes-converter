@@ -1551,7 +1551,7 @@ def _extract_company_from_excel_rows(rows_by_sheet):
         for i, row in enumerate(rows[:-1]):
             texts = [_cell_to_text(x) for x in row]
             low = [x.lower() for x in texts]
-            if any('ime poslovnega subjekta' in x for x in low) and i + 1 < len(rows):
+            if any(('ime poslovnega subjekta' in x or 'ime družbe oz. podjetnika' in x) for x in low) and i + 1 < len(rows):
                 candidate = _cell_to_text(rows[i+1][0]) if rows[i+1] else ""
                 if candidate and len(candidate) > 2:
                     c.name = candidate
@@ -1707,6 +1707,19 @@ def parse_ajpes_lp_portal_xlsx(xlsx_path, tip_override=None, tip_subjekta_overri
     return validate(result)
 
 
+def _find_cur_col(rows):
+    """Indeks stolpca z glavo 'Tekočega leta' (če obstaja tudi glava za preteklo leto, desno od njega)."""
+    cur = prev = None
+    for row in rows[:30]:
+        for j, v in enumerate(row):
+            t = _cell_to_text(v).lower().strip() if v is not None else ""
+            if cur is None and re.search(r'tekočega\s+leta', t):
+                cur = j
+            elif prev is None and re.search(r'prete[kč]lo\s+leto|prej[šs]njega\s+leta', t):
+                prev = j
+    return cur if (cur is not None and prev is not None and prev > cur) else None
+
+
 def parse_excel_rows(rows_by_sheet, tip_override=None, tip_subjekta_override=None, source_format="XLSX"):
     result = ParseResult(pdf_format=source_format)
     # AJPES obrazec LP (xls/xlsx z listi "Osnovni podatki", "BS", "IPI", "IBD-BI", "Dod.BS",
@@ -1714,8 +1727,9 @@ def parse_excel_rows(rows_by_sheet, tip_override=None, tip_subjekta_override=Non
     # in kontrole (npr. "MODUL 11a | 151 | 3 | 3" na listu Osnovni podatki ali XML) z istimi
     # številkami, ki bi sicer prepisale prave AOP vrednosti (npr. AOP 151 = 3 namesto 142.575,51).
     _lp_sheets = {str(n).strip().upper(): n for n in rows_by_sheet}
-    if "BS" in _lp_sheets and "IPI" in _lp_sheets:
-        rows_by_sheet = {n: rows_by_sheet[n] for n in (_lp_sheets["BS"], _lp_sheets["IPI"])}
+    _ipi_key = "IPI" if "IPI" in _lp_sheets else ("IPIZ" if "IPIZ" in _lp_sheets else None)
+    if "BS" in _lp_sheets and _ipi_key:
+        rows_by_sheet = {n: rows_by_sheet[n] for n in (_lp_sheets["BS"], _lp_sheets[_ipi_key])}
 
     c, all_cell_text = _extract_company_from_excel_rows(rows_by_sheet)
     c = finalize_company(c, tip_override, tip_subjekta_override)
@@ -1724,25 +1738,38 @@ def parse_excel_rows(rows_by_sheet, tip_override=None, tip_subjekta_override=Non
 
     seen = set()
     for rows in rows_by_sheet.values():
+        cur_col = _find_cur_col(rows)
         for row in rows:
             for idx, val in enumerate(row):
                 aop = _aop_from_cell(val)
                 if not aop or aop in seen:
                     continue
                 # prva numerična vrednost desno od AOP = tekoče leto, naslednja = prejšnje leto
-                nums = []
+                nums = []; cols = []
                 for j in range(idx + 1, min(len(row), idx + 5)):
                     num = _cell_to_number(row[j])
                     if num is not None:
-                        nums.append(num)
+                        nums.append(num); cols.append(j)
                 if not nums:
                     continue
+                # Prazna celica v stolpcu "Tekočega leta" = 0. Brez tega bi se vrednost iz stolpca
+                # "Preteklo leto" napačno prebrala kot tekoče leto (npr. MIV Servis, lp-obrazec z listom IPIZ).
+                if cur_col is not None and idx < cur_col and cols[0] > cur_col:
+                    nums.insert(0, 0.0)
+                nums = [(round(x, 2) if abs(x - round(x, 2)) < 1e-6 else x) for x in nums]   # šum plavajoče vejice
                 result.aop_data[aop] = AopEntry(
                     aop=aop,
                     current_year=nums[0],
                     previous_year=nums[1] if len(nums) > 1 else None
                 )
                 seen.add(aop)
+    # Obrazec ima pri izgubi/dobičku včasih prazen "Čisti izid" (izpolnjen le celotni): izpeljemo po formuli obrazca.
+    if cur_col_any := any(_find_cur_col(r) is not None for r in rows_by_sheet.values()):
+        g = lambda k: (result.aop_data[k].current_year if k in result.aop_data and result.aop_data[k].current_year else 0.0)
+        if g("183") and not g("187"):
+            result.aop_data["187"] = AopEntry(aop="187", current_year=round(g("183") + g("184") + g("185"), 2), previous_year=None)
+        if g("182") and not g("186"):
+            result.aop_data["186"] = AopEntry(aop="186", current_year=round(g("182") - g("184") - g("185"), 2), previous_year=None)
     return validate(result)
 
 # ── PARSER: "GD in ZADRUGE" zbirni Excel (BS+IPI na enem listu, stolpec C = AOP koda,
