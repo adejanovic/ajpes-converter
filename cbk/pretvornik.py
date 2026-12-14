@@ -6866,6 +6866,96 @@ def parse_podjetje_opis_aop_pdf(pages_text, pages_words, tip_override=None, tip_
     return validate(result)
 
 
+# ── PARSER: IPI s oštevilčenimi postavkami brez AOP kod ("1. ČISTI PRIHODKI IZ PRODAJE", a), b) …) ──
+# Npr. KOMP-R d.o.o. (program z BS po AOP/konto in IPI po členitvi ZGD). Stolpca (tekoče/primerjalno)
+# se ločita po desnem robu (x1) zneskov, postavke pa se preslikajo po številki točke in črki podtočke.
+_IPI_NUM_MAP = {
+    ('1', None): '110', ('1', 'a'): '111', ('1', 'b'): '115', ('2', None): '121', ('3', None): '122',
+    ('4', None): '125', ('5', None): '128', ('5', 'a'): '129', ('5', 'b'): '134',
+    ('6', None): '139', ('6', 'a'): '140', ('6', 'c'): '143', ('7', None): '144', ('7', 'a'): '145',
+    ('7', 'b'): '146', ('7', 'c'): '147', ('8', None): '148',
+    ('9', None): '155', ('9', 'a'): '156', ('9', 'b'): '157', ('9', 'c'): '158', ('9', 'č'): '159',
+    ('10', None): '160', ('10', 'a'): '161', ('10', 'b'): '162', ('11', None): '163', ('11', 'a'): '164',
+    ('11', 'b'): '165', ('12', None): '168', ('13', None): '169', ('13', 'a'): '170', ('13', 'b'): '171',
+    ('13', 'c'): '172', ('13', 'č'): '173', ('14', None): '174', ('14', 'a'): '175', ('14', 'b'): '176',
+    ('14', 'c'): '177', ('15', None): '178', ('16', None): '181', ('17', None): '184', ('18', None): '185',
+}
+
+def _is_ipi_numerirani_pdf(pages_text):
+    t = pages_text[0] if pages_text else ""
+    return bool(re.search(r'IZKAZ POSLOVNEGA IZIDA', t) and re.search(r'^1\.\s*ČISTI PRIHODKI IZ PRODAJE', t, re.M)
+                and re.search(r'^19\.\s*ČISTI POSLOVNI IZID', t, re.M) and 'AOP' not in t)
+
+def parse_ipi_numerirani_pdf(pages_text, pages_words, tip_override=None, tip_subjekta_override=None):
+    result = ParseResult(pdf_format="IPI_NUMERIRAN")
+    first = pages_text[0]
+    c = CompanyInfo(); c.tip_subjekta = "1"
+    m = re.search(r'^(.+?)\s+Matična številka:\s*(\d{6,8})', first, re.M)
+    if m: c.name, c.registration_number = m.group(1).strip(), m.group(2)
+    m = re.search(r'Davčna številka:\s*(\d+)', first)
+    if m: c.tax_number = m.group(1)
+    m = re.search(r'za obdobje od\s+(\d{1,2}\.\d{1,2}\.\d{4})\s+do\s+(\d{1,2}\.\d{1,2}\.\d{4})', first)
+    if m: c.period_from, c.period_to = m.group(1), m.group(2)
+    result.company = finalize_company(c, tip_override, tip_subjekta_override)
+    result.subject_type = _subject_type_from_tip_subjekta(result.company.tip_subjekta)
+    money = re.compile(r'^-?\d{1,3}(?:\.\d{3})*,\d{2}$')
+    words = [w for pw in pages_words for w in pw]
+    mw = [w for w in words if money.match(w['text']) and w['x0'] > 250]
+    if not mw:
+        result.errors.append("Zneskov ni mogoče prebrati.")
+        return validate(result)
+    x1s = sorted(set(round(w['x1']) for w in mw))
+    gaps = [(x1s[i + 1] - x1s[i], (x1s[i] + x1s[i + 1]) / 2) for i in range(len(x1s) - 1)]
+    split = max(gaps)[1] if gaps and max(gaps)[0] > 25 else 1e9
+    rows = {}
+    for w in words:
+        rows.setdefault(round(w['top']), []).append(w)
+    vals, pokoj = {}, None
+    for top, ws in sorted(rows.items()):
+        ws.sort(key=lambda w: w['x0'])
+        lbl = ' '.join(w['text'] for w in ws if not (money.match(w['text']) and w['x0'] > 250)).strip()
+        nums = [w for w in ws if money.match(w['text']) and w['x0'] > 250]
+        if not nums:
+            continue
+        cur = next((parse_si(w['text']) for w in nums if w['x1'] <= split), None)
+        mm = re.match(r'^(\d{1,2})\.\s', lbl)
+        sm = re.match(r'^([a-zč])\)\s', lbl)
+        if mm:
+            key = (mm.group(1), None); last_no = mm.group(1)
+        elif sm:
+            key = (last_no, sm.group(1))
+        elif re.match(r'^-\s*od tega.*pokojnin', lbl, re.I):
+            pokoj = cur; continue
+        else:
+            continue
+        vals[key] = 0.0 if cur is None else cur
+    d = {}
+    for k, aop in _IPI_NUM_MAP.items():
+        if k in vals: d[aop] = vals[k]
+    if ('6', 'b') in vals:
+        d['141'] = pokoj if pokoj is not None else 0.0
+        d['142'] = round(vals[('6', 'b')] - d['141'], 2)
+    g = lambda k: d.get(k, 0.0)
+    if '148' in d: d['150'] = d['148']
+    if '178' in d: d['180'] = round(d['178'] - g('179'), 2)
+    d['126'] = round(g('110') + g('121') + g('122') + g('123') + g('124') + g('125'), 2)
+    d['127'] = round(g('128') + g('139') + g('144') + g('148'), 2)
+    d['153'] = round(g('155') + g('160') + g('163'), 2)
+    d['166'] = round(g('168') + g('169') + g('174'), 2)
+    oper = round(d['126'] - d['127'], 2)
+    d['151'], d['152'] = (oper, 0.0) if oper >= 0 else (0.0, -oper)
+    tot = round(oper + d['153'] - d['166'] + g('178') - g('181'), 2)
+    d['182'], d['183'] = (tot, 0.0) if tot >= 0 else (0.0, -tot)
+    net = round(tot - g('184') - g('185'), 2)
+    d['186'], d['187'] = (net, 0.0) if net >= 0 else (0.0, -net)
+    printed = vals.get(('19', None))
+    if printed is not None and abs(printed - net) > 0.01:
+        result.warnings.append(f"Čisti poslovni izid v izkazu ({printed:,.2f}) se ne ujema z izračunom ({net:,.2f}).")
+    for k, v in d.items():
+        result.aop_data[k] = AopEntry(aop=k, current_year=v, previous_year=None)
+    return validate(result)
+
+
 def parse_pdf_file(pdf_path, tip_override=None, tip_subjekta_override=None):
     pages_text = []
     pages_words = []
@@ -6887,6 +6977,8 @@ def parse_pdf_file(pdf_path, tip_override=None, tip_subjekta_override=None):
         return parse_ocr_fallback_format(pdf_path, tip_override, tip_subjekta_override)
     if _is_edavki_ddd_text(pages_text):
         return parse_edavki_ddd_sp_text(pages_text, tip_override, tip_subjekta_override)
+    if _is_ipi_numerirani_pdf(pages_text):
+        return parse_ipi_numerirani_pdf(pages_text, pages_words, tip_override, tip_subjekta_override)
     if _is_podjetje_opis_aop_pdf(pages_text):
         return parse_podjetje_opis_aop_pdf(pages_text, pages_words, tip_override, tip_subjekta_override)
     fmt = detect_pdf_format(pages_text)
