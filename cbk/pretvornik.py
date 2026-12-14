@@ -575,7 +575,7 @@ def is_scanned_no_text(pages_text):
 def validate(result):
     if not result.company.name and result.pdf_format not in ("GDZADRUGE", "OCR", "OCR_SCAN", "AJPES_NATIVE_XLS", "OBRACUNI_MEDLETNI", "AJPES_MEDLETNI_1COL_XLSX", "XLSX_BANKE_EUR"):
         result.errors.append("Ime podjetja ni najdeno.")
-    if not result.company.registration_number and result.pdf_format not in ("UPR", "GDZADRUGE", "OCR", "OCR_SCAN", "POROCILO_GD", "VIZIJA", "ZAVOD_MEDLETNI", "AJPES_NATIVE_XLS", "URADNI", "OBRACUNI_MEDLETNI", "BS_IPI_AJPES", "AJPES_1COL", "VASCO_AJPES_1COL", "AJPES_ZAP", "PODATKI_AJPES", "AJPES_MEDLETNI_1COL_XLSX", "NOVA_VERZIJA", "TEKOCE_ZAP", "GD_SLASH_XLSX", "XLSX_BANKE_EUR", "PLAN_1COL_PDF", "PODATEK_TEKOCEGA_PDF", "VELE_BIRO_IPI_PDF", "PODJETJE_OPIS_AOP"):
+    if not result.company.registration_number and result.pdf_format not in ("UPR", "GDZADRUGE", "OCR", "OCR_SCAN", "POROCILO_GD", "VIZIJA", "ZAVOD_MEDLETNI", "AJPES_NATIVE_XLS", "URADNI", "OBRACUNI_MEDLETNI", "BS_IPI_AJPES", "AJPES_1COL", "VASCO_AJPES_1COL", "AJPES_ZAP", "PODATKI_AJPES", "AJPES_MEDLETNI_1COL_XLSX", "NOVA_VERZIJA", "TEKOCE_ZAP", "GD_SLASH_XLSX", "XLSX_BANKE_EUR", "PLAN_1COL_PDF", "PODATEK_TEKOCEGA_PDF", "VELE_BIRO_IPI_PDF", "PODJETJE_OPIS_AOP", "AOP_KONTO"):
         result.errors.append("Matična številka ni najdena.")
     # Preveri 001/055 samo če je to BS datoteka (IPI-only je ok brez njiju)
     def _safe_aop_int(k):
@@ -6956,6 +6956,46 @@ def parse_ipi_numerirani_pdf(pages_text, pages_words, tip_override=None, tip_sub
     return validate(result)
 
 
+# ── PARSER: izpis "BILANCA STANJA / BILANCA IZIDA" s stolpci AOP | NAZIV POSTAVKE | KONTO | TEKOČE LETO | PRETEKLO LETO ──
+# Npr. KREATIVNO MESTO d.o.o. (zneski "v EUR (brez centov)" z decimalkami). Vsaka postavka se začne z AOP kodo,
+# konča pa s tekočim in preteklim zneskom; vrstice brez AOP na začetku (prelomi opisa) se preskočijo.
+# Preteklo leto se nikoli ne uporabi kot tekoče.
+_KONTO_HDR_RE = re.compile(r'^AOP\s+NAZIV POSTAVKE\s+KONTO\s+TEKO.{0,4}LETO\s+PRETEKLO LETO', re.M)
+
+def _is_aop_konto_pdf(pages_text):
+    t = pages_text[0] if pages_text else ""
+    return bool(_KONTO_HDR_RE.search(t) and re.search(r'^(?:BILANCA STANJA|BILANCA IZIDA|IZKAZ POSLOVNEGA IZIDA)\b', t, re.M))
+
+def parse_aop_konto_pdf(pages_text, pages_words, tip_override=None, tip_subjekta_override=None):
+    result = ParseResult(pdf_format="AOP_KONTO")
+    first = pages_text[0]
+    c = CompanyInfo(); c.tip_subjekta = "1"
+    line0 = first.split('\n')[0]
+    m = re.match(r'^(.*?\b(?:d\.o\.o\.|d\.d\.|s\.p\.|d\.n\.o\.))', line0, re.I)
+    if m: c.name = m.group(1).strip()
+    m = re.search(r'za obdobje od\s+(\d{1,2}\.\d{1,2}\.\d{4})\s+do\s+(\d{1,2}\.\d{1,2}\.\d{4})', first)
+    if m:
+        c.period_from, c.period_to = m.group(1), m.group(2)
+    else:
+        m = re.search(r'na dan\s+(\d{1,2}\.\d{1,2}\.\d{4})', first)
+        if m: c.period_to = m.group(1)
+    if c.period_to and not c.period_from:
+        c.period_from = "1.1." + c.period_to.split('.')[-1]
+    result.company = finalize_company(c, tip_override, tip_subjekta_override)
+    result.subject_type = _subject_type_from_tip_subjekta(result.company.tip_subjekta)
+    line_re = re.compile(r'^(\d{3})\s+.*?(-?\d{1,3}(?:\.\d{3})*,\d{2})\s+(-?\d{1,3}(?:\.\d{3})*,\d{2})\s*$')
+    for t in pages_text:
+        for ln in t.split('\n'):
+            m = line_re.match(ln.strip())
+            if not m:
+                continue
+            aop = m.group(1)
+            if int(aop) > 189 or aop in result.aop_data:
+                continue
+            result.aop_data[aop] = AopEntry(aop=aop, current_year=parse_si(m.group(2)), previous_year=parse_si(m.group(3)))
+    return validate(result)
+
+
 def parse_pdf_file(pdf_path, tip_override=None, tip_subjekta_override=None):
     pages_text = []
     pages_words = []
@@ -6977,6 +7017,8 @@ def parse_pdf_file(pdf_path, tip_override=None, tip_subjekta_override=None):
         return parse_ocr_fallback_format(pdf_path, tip_override, tip_subjekta_override)
     if _is_edavki_ddd_text(pages_text):
         return parse_edavki_ddd_sp_text(pages_text, tip_override, tip_subjekta_override)
+    if _is_aop_konto_pdf(pages_text):
+        return parse_aop_konto_pdf(pages_text, pages_words, tip_override, tip_subjekta_override)
     if _is_ipi_numerirani_pdf(pages_text):
         return parse_ipi_numerirani_pdf(pages_text, pages_words, tip_override, tip_subjekta_override)
     if _is_podjetje_opis_aop_pdf(pages_text):
