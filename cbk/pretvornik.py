@@ -6996,6 +6996,173 @@ def parse_aop_konto_pdf(pages_text, pages_words, tip_override=None, tip_subjekta
     return validate(result)
 
 
+# ── PARSER: JOLP izpis za "določene uporabnike" (javni zavodi, EKN) ───────────────────────────
+# Bilanca stanja ("A) DOLGOROČNA SREDSTVA IN SREDSTVA V UPRAVLJANJU …") in Izkaz prihodkov in odhodkov
+# določenih uporabnikov s centi, brez AOP kod. Postavke se preslikajo na standardni CBK template
+# (AOP 001–096 in 110–189), ker CBK tudi za zavode (tip subjekta 5/6) uporablja standardni obrazec.
+# Pravila preslikave: neopredmetena sredstva in zgradbe/oprema se izkažejo po neodpisani vrednosti,
+# aktivne časovne razmejitve (AOP 053) in pasivne časovne razmejitve (AOP 095) se izločijo iz kratkoročnih
+# postavk, viri sredstev v upravljanju (konto 980) gredo med kapital, presežek prihodkov/odhodkov v čisti izid.
+def _is_jolp_ekn_pdf(pages_text):
+    t = pages_text[0] if pages_text else ""
+    return bool(re.search(r'A\) DOLGOROČNA SREDSTVA IN SREDSTVA V UPRAVLJANJU', t) and re.search(r'Bilanca stanja na dan', t))
+
+def parse_jolp_ekn_pdf(pages_text, tip_override=None, tip_subjekta_override=None):
+    result = ParseResult(pdf_format="JOLP_EKN")
+    first = pages_text[0]
+    c = CompanyInfo()
+    lines0 = [l.strip() for l in first.split('\n') if l.strip()]
+    for l in lines0:
+        if not l.lower().startswith('podatki so v eur'):
+            c.name = l; break
+    m = re.search(r'Mati[cč]na [sš]tevilka:\s*(\d{7,10})', first)
+    if m: c.registration_number = m.group(1)
+    m = re.search(r'Bilanca stanja na dan\s+(\d{1,2}\.\d{1,2}\.\d{4})', first)
+    if m: c.period_to = m.group(1)
+    m = re.search(r'v obdobju od\s+(\d{1,2}\.\d{1,2})\.\s+do\s+(\d{1,2}\.\d{1,2}\.\d{4})', "\n".join(pages_text))
+    if m and c.period_to:
+        c.period_from = m.group(1) + "." + c.period_to.split('.')[-1]
+    c.tip_subjekta = "6"
+    result.company = finalize_company(c, tip_override, tip_subjekta_override)
+    result.subject_type = _subject_type_from_tip_subjekta(result.company.tip_subjekta)
+
+    num = r'(-?\d{1,3}(?:\.\d{3})*,\d{2})'
+    NUM_RE = re.compile(r'^(.+?)\s+' + num + r'\s+' + num + r'(?:\s+Stran \d+ od \d+)?\s*$')
+    ONLY_NUM = re.compile(r'^' + num + r'\s+' + num + r'(?:\s+Stran \d+ od \d+)?\s*$')
+    rows = []   # [label, current, previous] v vrstnem redu izpisa
+    pend = []   # vrstice brez zneskov: nadaljevanje opisa prejšnje postavke ALI začetek opisa naslednje
+    started = False
+    def _flush_cont():
+        # vrstice brez zneskov, za katerimi sledi vrstica z opisom IN zneski, so nadaljevanje opisa prejšnje postavke
+        if pend and rows:
+            rows[-1][0] = re.sub(r'\s+', ' ', rows[-1][0] + " " + " ".join(pend)).strip()
+        pend.clear()
+    for t in pages_text:
+        stop = False
+        for ln in t.split('\n'):
+            ln = ln.strip()
+            if not ln or re.match(r'^Stran \d+ od \d+$', ln) or re.match(r'^20\d\d 20\d\d$', ln) or ln.startswith('Podatki so v EUR'):
+                continue
+            if re.search(r'po vrstah dejavnosti', ln):
+                stop = True; break
+            if not started:
+                started = (ln == 'SREDSTVA')
+                continue
+            if ln == 'OBVEZNOSTI DO VIROV SREDSTEV' or re.match(r'^(Izkaz prihodkov|Bilanca stanja|Mati[cč]na|Šifra)', ln):
+                _flush_cont()
+                continue
+            m = NUM_RE.match(ln)
+            if m:
+                _flush_cont()
+                rows.append([re.sub(r'\s+', ' ', m.group(1)).strip(), parse_si(m.group(2)), parse_si(m.group(3))])
+                continue
+            m = ONLY_NUM.match(ln)
+            if m and pend:
+                rows.append([re.sub(r'\s+', ' ', " ".join(pend)).strip(), parse_si(m.group(1)), parse_si(m.group(2))])
+                pend.clear()
+                continue
+            pend.append(ln)
+        if stop: break
+    _flush_cont()
+    seen = {}
+    def g(label, nth=0):
+        hits = [r[1] for r in rows if r[0] == label]
+        return hits[nth] if len(hits) > nth else None
+    miss = []
+    def need(label, nth=0):
+        v = g(label, nth)
+        if v is None:
+            miss.append(label); return 0.0
+        return v
+    R = lambda x: round(x, 2)
+    d = {}
+    # ---- Sredstva
+    neopr = R(need('NEOPREDMETENA SREDSTVA IN DOLGOROČNE AKTIVNE ČASOVNE RAZMEJITVE') - need('POPRAVEK VREDNOSTI NEOPREDMETENIH SREDSTEV'))
+    nepr = R(need('NEPREMIČNINE') - need('POPRAVEK VREDNOSTI ZGRADB'))
+    oprema = R(need('OPREMA IN DRUGA OPREDMETENA OSNOVNA SREDSTVA') - need('POPRAVEK VREDNOSTI OPREME IN DRUGIH OPREDMETENIH OSNOVNIH SREDSTEV'))
+    d['005'] = neopr; d['004'] = neopr; d['003'] = neopr
+    d['012'] = nepr; d['014'] = oprema; d['010'] = R(nepr + oprema)
+    d['019'] = R(need('DOLGOROČNE FINANČNE NALOŽBE') + need('DOLGOROČNO DANA POSOJILA IN DEPOZITI'))
+    d['030'] = R(need('DOLGOROČNE TERJATVE IZ POSLOVANJA') + need('TERJATVE ZA SREDSTVA DANA V UPRAVLJANJE'))
+    d['027'] = d['030']
+    d['002'] = R(d['003'] + d['010'] + d['019'] + d['027'])
+    d['035'] = R(need('ZALOGE MATERIALA') + need('ZALOGE DROBNEGA INVENTARJA IN EMBALAŽE') + need('OBRAČUN NABAVE MATERIALA'))
+    d['036'] = need('NEDOKONČANA PROIZVODNJA'); d['037'] = need('PROIZVODI')
+    d['038'] = R(need('ZALOGE BLAGA') + need('OBRAČUN NABAVE BLAGA') + need('DRUGE ZALOGE'))
+    d['034'] = R(d['035'] + d['036'] + d['037'] + d['038'])
+    d['047'] = R(need('KRATKOROČNE FINANČNE NALOŽBE') + need('KRATKOROČNE TERJATVE IZ FINANCIRANJA')); d['045'] = d['047']; d['040'] = d['047']
+    d['050'] = need('KRATKOROČNE TERJATVE DO KUPCEV')
+    d['051'] = R(need('KRATKOROČNE TERJATVE DO UPORABNIKOV ENOTNEGA KONTNEGA NAČRTA') + need('DRUGE KRATKOROČNE TERJATVE')
+                 + need('DANI PREDUJMI IN VARŠČINE') + need('NEPLAČANI ODHODKI'))
+    d['048'] = R(d['050'] + d['051'])
+    d['052'] = R(need('DENARNA SREDSTVA V BLAGAJNI IN TAKOJ UNOVČLJIVI VREDNOSTNI PAPIRJI') + need('DOBROIMETJE PRI BANKAH IN DRUGIH FINANČNIH USTANOVAH'))
+    d['032'] = R(d['034'] + d['040'] + d['048'] + d['052'])
+    d['053'] = need('AKTIVNE ČASOVNE RAZMEJITVE')
+    d['001'] = R(d['002'] + d['032'] + d['053'])
+    d['054'] = need('IZVENBILANČNA EVIDENCA', 0)
+    # ---- Obveznosti do virov sredstev
+    d['090'] = R(need('KRATKOROČNE OBVEZNOSTI DO FINANCERJEV') + need('KRATKOROČNE OBVEZNOSTI IZ FINANCIRANJA')); d['087'] = d['090']
+    d['093'] = need('KRATKOROČNE OBVEZNOSTI DO DOBAVITELJEV')
+    d['094'] = R(need('KRATKOROČNE OBVEZNOSTI ZA PREJETE PREDUJME IN VARŠČINE') + need('KRATKOROČNE OBVEZNOSTI DO ZAPOSLENIH')
+                 + need('DRUGE KRATKOROČNE OBVEZNOSTI IZ POSLOVANJA') + need('KRATKOROČNE OBVEZNOSTI DO UPORABNIKOV ENOTNEGA KONTNEGA NAČRTA') + need('NEPLAČANI PRIHODKI'))
+    d['091'] = R(d['093'] + d['094'])
+    d['085'] = R(d['087'] + d['091'])
+    d['095'] = need('PASIVNE ČASOVNE RAZMEJITVE')
+    d['058'] = R(need('SPLOŠNI SKLAD') + need('REZERVNI SKLAD') + need('SKLAD NAMENSKEGA PREMOŽENJA V JAVNIH SKLADIH')
+                 + need('Sklad premoženja v drugih pravnih osebah javnega prava, ki je v njihovi lasti, za neopredmetena sredstva in opredmetena osnovna sredstva')
+                 + need('Sklad premoženja v drugih pravnih osebah javnega prava, ki je v njihovi lasti, za finančne naložbe')
+                 + need('OBVEZNOSTI ZA NEOPREDMETENA SREDSTVA IN OPREDMETENA OSNOVNA SREDSTVA') + need('OBVEZNOSTI ZA DOLGOROČNE FINANČNE NALOŽBE'))
+    d['057'] = d['058']
+    d['068'] = need('Presežek prihodkov nad odhodki'); d['069'] = need('Presežek odhodkov nad prihodki')
+    d['070'] = need('PRESEŽEK PRIHODKOV NAD ODHODKI'); d['071'] = need('PRESEŽEK ODHODKOV NAD PRIHODKI')
+    d['056'] = R(d['057'] + d['068'] - d['069'] + d['070'] - d['071'])
+    d['074'] = need('DOLGOROČNE PASIVNE ČASOVNE RAZMEJITVE'); d['073'] = need('REZERVACIJE'); d['072'] = R(d['073'] + d['074'])
+    d['078'] = need('DOLGOROČNE FINANČNE OBVEZNOSTI'); d['076'] = d['078']
+    d['083'] = need('DRUGE DOLGOROČNE OBVEZNOSTI'); d['080'] = d['083']
+    d['075'] = R(d['076'] + d['080'])
+    d['055'] = R(d['056'] + d['072'] + d['075'] + d['085'] + d['095'])
+    d['096'] = need('IZVENBILANČNA EVIDENCA', 1)
+    # ---- Izkaz prihodkov in odhodkov
+    d['112'] = R(need('PRIHODKI IZ JAVNIH FINANC IN NEJAVNIH VIROV ZA OPRAVLJANJE JAVNE SLUŽBE') + need('PRIHODKI OD PRODAJE PROIZVODOV, BLAGA IN STORITEV NA TRGU'))
+    d['111'] = d['112']; d['110'] = d['112']
+    d['121'] = need('POVEČANJE VREDNOSTI ZALOG'); d['122'] = need('ZMANJŠANJE VREDNOSTI ZALOG')
+    d['125'] = need('Č) PREVREDNOTOVALNI POSLOVNI PRIHODKI')
+    d['126'] = R(d['110'] + d['121'] - d['122'] + d['125'])
+    d['129'] = need('STROŠKI PRODANIH ZALOG'); d['131'] = need('STROŠKI MATERIALA'); d['130'] = d['131']
+    d['138'] = need('STROŠKI STORITEV'); d['134'] = d['138']
+    d['128'] = R(d['129'] + d['130'] + d['134'])
+    d['140'] = need('PLAČE IN NADOMESTILA PLAČ'); d['141'] = need('PRISPEVKI ZA SOCIALNO VARNOST'); d['143'] = need('DRUGI STROŠKI DELA')
+    d['139'] = R(d['140'] + d['141'] + d['143'])
+    d['145'] = need('G) AMORTIZACIJA'); d['144'] = d['145']
+    d['149'] = need('H) REZERVACIJE'); d['150'] = need('J) DRUGI STROŠKI'); d['148'] = R(d['149'] + d['150'])
+    d['127'] = R(d['128'] + d['139'] + d['144'] + d['148'])
+    oper = R(d['126'] - d['127']); d['151'], d['152'] = (oper, 0.0) if oper >= 0 else (0.0, -oper)
+    d['162'] = need('B) FINANČNI PRIHODKI'); d['160'] = d['162']; d['153'] = d['162']
+    d['173'] = need('K) FINANČNI ODHODKI'); d['169'] = d['173']; d['166'] = d['173']
+    d['180'] = need('C) DRUGI PRIHODKI'); d['178'] = d['180']
+    d['181'] = need('L) DRUGI ODHODKI')
+    tot = R(oper + d['153'] - d['166'] + d['178'] - d['181']); d['182'], d['183'] = (tot, 0.0) if tot >= 0 else (0.0, -tot)
+    d['184'] = need('Davek od dohodka pravnih oseb')
+    net = R(tot - d['184']); d['186'], d['187'] = (net, 0.0) if net >= 0 else (0.0, -net)
+    mz = re.search(r'Povprečno število zaposlenih[^\n]*?\s(\d+(?:,\d+)?)\s+\d+(?:,\d+)?\s*$', "\n".join(pages_text), re.M)
+    d['188'] = float(mz.group(1).replace(',', '.')) if mz else 0.0
+    if miss:
+        result.errors.append("Postavke niso najdene v izpisu: " + "; ".join(sorted(set(miss))[:6]))
+    # kontrole proti vsotam v izpisu
+    chk = [('AKTIVA', d['001'], g('I. AKTIVA SKUPAJ')), ('PASIVA', d['055'], g('I. PASIVA SKUPAJ')),
+           ('A) dolgoročna sredstva', d['002'], g('A) DOLGOROČNA SREDSTVA IN SREDSTVA V UPRAVLJANJU')),
+           ('N) celotni odhodki', R(d['127'] + d['166'] + d['181'] + d['128'] * 0 + 0), None),
+           ('presežek prihodkov', d['182'], g('O) PRESEŽEK PRIHODKOV')), ('čisti izid', d['186'], g('Presežek prihodkov obračunskega obdobja z upoštevanjem davka od dohodka'))]
+    for nm, mine, src in chk:
+        if src is not None and abs(mine - src) > 0.005:
+            result.errors.append(f"Kontrola {nm}: izračun {mine:,.2f} se ne ujema z izpisom {src:,.2f}.")
+    if abs(d['001'] - d['055']) > 0.005:
+        result.errors.append("SREDSTVA se ne ujemajo z OBVEZNOSTMI DO VIROV SREDSTEV.")
+    for k, v in d.items():
+        result.aop_data[k] = AopEntry(aop=k, current_year=v, previous_year=None)
+    return validate(result)
+
+
 def parse_pdf_file(pdf_path, tip_override=None, tip_subjekta_override=None):
     pages_text = []
     pages_words = []
@@ -7017,6 +7184,8 @@ def parse_pdf_file(pdf_path, tip_override=None, tip_subjekta_override=None):
         return parse_ocr_fallback_format(pdf_path, tip_override, tip_subjekta_override)
     if _is_edavki_ddd_text(pages_text):
         return parse_edavki_ddd_sp_text(pages_text, tip_override, tip_subjekta_override)
+    if _is_jolp_ekn_pdf(pages_text):
+        return parse_jolp_ekn_pdf(pages_text, tip_override, tip_subjekta_override)
     if _is_aop_konto_pdf(pages_text):
         return parse_aop_konto_pdf(pages_text, pages_words, tip_override, tip_subjekta_override)
     if _is_ipi_numerirani_pdf(pages_text):
