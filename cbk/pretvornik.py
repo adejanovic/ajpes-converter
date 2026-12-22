@@ -575,7 +575,7 @@ def is_scanned_no_text(pages_text):
 def validate(result):
     if not result.company.name and result.pdf_format not in ("GDZADRUGE", "OCR", "OCR_SCAN", "AJPES_NATIVE_XLS", "OBRACUNI_MEDLETNI", "AJPES_MEDLETNI_1COL_XLSX", "XLSX_BANKE_EUR"):
         result.errors.append("Ime podjetja ni najdeno.")
-    if not result.company.registration_number and result.pdf_format not in ("UPR", "GDZADRUGE", "OCR", "OCR_SCAN", "POROCILO_GD", "VIZIJA", "ZAVOD_MEDLETNI", "AJPES_NATIVE_XLS", "URADNI", "OBRACUNI_MEDLETNI", "BS_IPI_AJPES", "AJPES_1COL", "VASCO_AJPES_1COL", "AJPES_ZAP", "PODATKI_AJPES", "AJPES_MEDLETNI_1COL_XLSX", "NOVA_VERZIJA", "TEKOCE_ZAP", "GD_SLASH_XLSX", "XLSX_BANKE_EUR", "PLAN_1COL_PDF", "PODATEK_TEKOCEGA_PDF", "VELE_BIRO_IPI_PDF", "PODJETJE_OPIS_AOP", "AOP_KONTO"):
+    if not result.company.registration_number and result.pdf_format not in ("UPR", "GDZADRUGE", "OCR", "OCR_SCAN", "POROCILO_GD", "VIZIJA", "ZAVOD_MEDLETNI", "AJPES_NATIVE_XLS", "URADNI", "OBRACUNI_MEDLETNI", "BS_IPI_AJPES", "AJPES_1COL", "VASCO_AJPES_1COL", "AJPES_ZAP", "PODATKI_AJPES", "AJPES_MEDLETNI_1COL_XLSX", "NOVA_VERZIJA", "TEKOCE_ZAP", "GD_SLASH_XLSX", "XLSX_BANKE_EUR", "PLAN_1COL_PDF", "PODATEK_TEKOCEGA_PDF", "VELE_BIRO_IPI_PDF", "PODJETJE_OPIS_AOP", "AOP_KONTO", "KRATEK_IZKAZ_BS"):
         result.errors.append("Matična številka ni najdena.")
     # Preveri 001/055 samo če je to BS datoteka (IPI-only je ok brez njiju)
     def _safe_aop_int(k):
@@ -6996,6 +6996,137 @@ def parse_aop_konto_pdf(pages_text, pages_words, tip_override=None, tip_subjekta
     return validate(result)
 
 
+# ── PARSER: "Kratek izkaz poslovnega izida" + "Kratka bilanca stanja" (povzetek iz bruto bilance, brez AOP kod) ──
+# Primer: PEKARNA KAUČIČ (Minimax). Postavke se preslikajo na standardni CBK template; podrobnosti, ki jih izpis
+# ne vsebuje (npr. delitev zalog, delitev prihodkov po trgih), ostanejo prazne, vsote pa so izračunane in preverjene.
+def _is_kratek_izkaz_bs_pdf(pages_text):
+    t = "\n".join(pages_text[:3])
+    return bool(re.search(r'Kratek izkaz poslovnega izida', t) and re.search(r'Kratka bilanca stanja', t))
+
+_KRATEK_LABELS = [
+    # (začetek oznake, AOP)  -- brez podvajanja: vsote izračuna parser
+    ('Neopredmetena sredstva', '004'), ('Zemljišča', '011'), ('Zgradbe', '012'),
+    ('Oprema in druga opredmetena', '014'), ('Odložene terjatve za davek', '031'),
+    ('Zaloge (', '_zaloge'), ('Predujmi za zaloge', '039'),
+    ('Kratkoročne terjatve do kupcev', '050'), ('Druge kratkoročne poslovne terjatve', '051'),
+    ('Denarna sredstva', '052'), ('C. KRATKOROČNE AČR', '053'),
+    ('Osnovni kapital', '058'), ('Rezerve iz dobička', '061'), ('Rezerve zaradi vrednotenja', '301'),
+    ('Preneseni čisti dobiček', '068'), ('Prenesena čista izguba', '069'), ('Čisti poslovni izid obdobja', '_izid'),
+    ('B. REZERVACIJE IN DOLGOROČNE PČR', '073'),
+    ('Dolgoročne finančne obveznosti do bank', '078'), ('Dolgoročne obveznosti iz najemov', '079'),
+    ('Kratkoročne finančne obveznosti do bank', '089'), ('Kratkoročne obveznosti iz najemov', '090'),
+    ('Obveznosti do dobaviteljev', '093'), ('Druge kratkoročne poslovne obveznosti', '094'),
+    ('D. KRATKOROČNE PČR', '095'),
+    ('Čisti prihodki od prodaje', '110'), ('Drugi poslovni prihodki', '125'),
+    ('Nabavna vrednost prodanega blaga', '129'), ('Stroški materiala', '130'), ('Stroški storitev', '134'),
+    ('Stroški dela', '139'), ('Amortizacija', '145'), ('Prevrednotovalni poslovni odhodki', '_prev'),
+    ('Drugi poslovni odhodki', '150'), ('Finančni prihodki', '153'), ('Finančni odhodki', '166'),
+    ('Drugi prihodki', '180'), ('Drugi odhodki', '181'), ('Davek iz dobička', '184'),
+]
+_KRATEK_CHECKS = [  # (začetek oznake, ime kontrole) -- vsote iz izpisa, s katerimi primerjamo izračun
+    ('SKUPAJ SREDSTVA', 'SREDSTVA'), ('SKUPAJ OBVEZNOSTI DO VIROV SREDSTEV', 'OBVEZNOSTI'), ('A. KAPITAL', 'KAPITAL'),
+    ('A. DOLGOROČNA SREDSTVA', 'DOLGOROČNA'), ('B. KRATKOROČNA SREDSTVA', 'KRATKOROČNA'),
+    ('C. DOLGOROČNE OBVEZNOSTI', 'DOLG.OBV'), ('Č. KRATKOROČNE OBVEZNOSTI', 'KRAT.OBV'),
+    ('POSLOVNI PRIHODKI', 'POSL.PRIH'), ('Stroški blaga, materiala in storitev', 'STR.BMS'), ('Odpisi vrednosti', 'ODPISI'),
+    ('POSLOVNI IZID (EBIT)', 'EBIT'), ('CELOTNI DOBIČEK PRED OBDAVČITVIJO', 'CELOTNI'), ('ČISTI POSLOVNI IZID OBDOBJA', 'NETO'),
+]
+
+def parse_kratek_izkaz_bs_pdf(pages_text, tip_override=None, tip_subjekta_override=None):
+    result = ParseResult(pdf_format="KRATEK_IZKAZ_BS")
+    full = "\n".join(pages_text)
+    c = CompanyInfo(); c.tip_subjekta = "1"
+    m = re.match(r'^(.*?\b(?:d\.o\.o\.|d\.d\.|s\.p\.|d\.n\.o\.|k\.d\.))', full.split('\n')[0].strip(), re.I)
+    if m: c.name = m.group(1).strip()
+    m = re.search(r'za obdobje\s+(\d{1,2}\.\d{1,2}\.\d{4})\s*[–-]\s*(\d{1,2}\.\d{1,2}\.\d{4})', full)
+    if m: c.period_from, c.period_to = m.group(1), m.group(2)
+    result.company = finalize_company(c, tip_override, tip_subjekta_override)
+    result.subject_type = _subject_type_from_tip_subjekta(result.company.tip_subjekta)
+    num = r'-?\d{1,3}(?:\.\d{3})*,\d{2}'
+    line_re = re.compile(r'^(.*?)\s+(' + num + r')(?:\s+(' + num + r'))?\s*$')
+    cur, prev, chk = {}, {}, {}
+    sect = 'ipi'
+    for ln in full.split('\n'):
+        ln = ln.strip()
+        if ln.startswith('Kratka bilanca stanja'): sect = 'bs'
+        elif ln.startswith('Kratek izkaz poslovnega izida'): sect = 'ipi'
+        if ln.startswith(('Vir:', 'Kontrola', 'Primerjalni')): continue
+        m = line_re.match(ln)
+        if not m or ln.startswith('od tega') or ln.startswith('EBITDA'):
+            continue
+        label = m.group(1).strip(); v = parse_si(m.group(2)); pv = parse_si(m.group(3)) if m.group(3) else None
+        for st, nm in _KRATEK_CHECKS:
+            if label.startswith(st) and nm not in chk:
+                if not (nm == 'KAPITAL' and sect != 'bs') and not (nm == 'POSL.PRIH' and sect != 'ipi'):
+                    chk[nm] = (v, pv); break
+        else:
+            pass
+        if label.startswith(tuple(st for st, _ in _KRATEK_CHECKS)) and any(label.startswith(st) for st, _ in _KRATEK_CHECKS if st not in ('Odpisi vrednosti',) ) and label not in ('Drugi poslovni odhodki (48)',):
+            # oznake vsot ne smejo biti hkrati listne postavke
+            if any(label.startswith(st) for st, _ in _KRATEK_CHECKS) and not any(label.startswith(st) for st, _ in _KRATEK_LABELS if label.startswith(st) and len(st) >= 10 and st not in ('Stroški blaga, materiala in storitev',)):
+                continue
+        for st, aop in _KRATEK_LABELS:
+            if label.startswith(st) and (aop, sect) not in [(a, s2) for a, s2 in []]:
+                if aop in cur and aop[0] != '_' and not (aop in ('110',) and False):
+                    break
+                if sect == 'bs' and aop in ('110', '125', '129', '130', '134', '139', '145', '150', '153', '166', '180', '181', '184'): break
+                if sect == 'ipi' and not (aop in ('110', '125', '129', '130', '134', '139', '145', '_prev', '150', '153', '166', '180', '181', '184')): break
+                cur[aop] = v; prev[aop] = pv
+                break
+    R = lambda x: round(x, 2)
+    g = lambda d, k: d.get(k, 0.0) or 0.0
+    miss = [k for k in ('004', '011', '012', '014', '052', '058', '110', '125', '129', '130', '134', '139', '145', '150') if k not in cur]
+    if miss:
+        result.errors.append("Postavke niso najdene v izpisu: " + ", ".join(miss))
+    def derive(d, ipi=True):
+        o = {}
+        zal = g(d, '_zaloge') + g(d, '039')
+        o['004'] = g(d, '004'); o['003'] = o['004']
+        for k in ('011', '012', '014'): o[k] = g(d, k)
+        o['010'] = R(o['011'] + o['012'] + o['014']); o['031'] = g(d, '031')
+        o['002'] = R(o['003'] + o['010'] + o['031'])
+        o['034'] = R(zal)
+        if g(d, '039'): o['039'] = g(d, '039')
+        o['050'] = g(d, '050'); o['051'] = g(d, '051'); o['048'] = R(o['050'] + o['051']); o['052'] = g(d, '052')
+        o['032'] = R(o['034'] + o['048'] + o['052']); o['053'] = g(d, '053'); o['001'] = R(o['002'] + o['032'] + o['053'])
+        o['058'] = g(d, '058'); o['057'] = o['058']; o['061'] = g(d, '061'); o['301'] = g(d, '301')
+        o['068'] = g(d, '068'); o['069'] = g(d, '069')
+        izid = g(d, '_izid'); o['070'], o['071'] = (izid, 0.0) if izid >= 0 else (0.0, -izid)
+        o['056'] = R(o['057'] + o['061'] + o['301'] + o['068'] - o['069'] + o['070'] - o['071'])
+        o['073'] = g(d, '073'); o['072'] = o['073']
+        o['078'] = g(d, '078'); o['079'] = g(d, '079'); o['076'] = R(o['078'] + o['079']); o['075'] = o['076']
+        o['089'] = g(d, '089'); o['090'] = g(d, '090'); o['087'] = R(o['089'] + o['090'])
+        o['093'] = g(d, '093'); o['094'] = g(d, '094'); o['091'] = R(o['093'] + o['094'])
+        o['085'] = R(o['087'] + o['091']); o['095'] = g(d, '095')
+        o['055'] = R(o['056'] + o['072'] + o['075'] + o['085'] + o['095'])
+        return o
+    bs_c, bs_p = derive(cur), (derive(prev) if all(v is not None for v in prev.values()) or prev else {})
+    d = dict(bs_c)
+    # IPI
+    d['110'] = g(cur, '110'); d['111'] = d['110']; d['125'] = g(cur, '125')
+    d['126'] = R(d['110'] + d['125'])
+    d['129'] = g(cur, '129'); d['130'] = g(cur, '130'); d['134'] = g(cur, '134'); d['128'] = R(d['129'] + d['130'] + d['134'])
+    d['139'] = g(cur, '139'); d['145'] = g(cur, '145'); d['144'] = R(d['145'] + g(cur, '_prev'))
+    d['150'] = g(cur, '150'); d['148'] = d['150']
+    d['127'] = R(d['128'] + d['139'] + d['144'] + d['148'])
+    op = R(d['126'] - d['127']); d['151'], d['152'] = (op, 0.0) if op >= 0 else (0.0, -op)
+    d['153'] = g(cur, '153'); d['166'] = g(cur, '166')
+    d['180'] = g(cur, '180'); d['178'] = d['180']; d['181'] = g(cur, '181')
+    tot = R(op + d['153'] - d['166'] + d['178'] - d['181']); d['182'], d['183'] = (tot, 0.0) if tot >= 0 else (0.0, -tot)
+    d['184'] = g(cur, '184'); net = R(tot - d['184']); d['186'], d['187'] = (net, 0.0) if net >= 0 else (0.0, -net)
+    if g(cur, '_prev') and False: pass
+    comp = {'SREDSTVA': d['001'], 'OBVEZNOSTI': d['055'], 'KAPITAL': d['056'], 'DOLGOROČNA': d['002'], 'KRATKOROČNA': d['032'],
+            'DOLG.OBV': d['075'], 'KRAT.OBV': d['085'], 'POSL.PRIH': d['126'], 'STR.BMS': d['128'], 'ODPISI': d['144'],
+            'EBIT': op, 'CELOTNI': tot, 'NETO': net}
+    for nm, mine in comp.items():
+        if nm in chk and chk[nm][0] is not None and abs(mine - chk[nm][0]) > 0.005:
+            result.errors.append(f"Kontrola {nm}: izračun {mine:,.2f} se ne ujema z izpisom {chk[nm][0]:,.2f}.")
+    if abs(d['001'] - d['055']) > 0.005:
+        result.errors.append("SREDSTVA se ne ujemajo z OBVEZNOSTMI DO VIROV SREDSTEV.")
+    for k, v in d.items():
+        result.aop_data[k] = AopEntry(aop=k, current_year=v, previous_year=(bs_p.get(k) if bs_p else None))
+    return validate(result)
+
+
 # ── PARSER: JOLP izpis za "določene uporabnike" (javni zavodi, EKN) ───────────────────────────
 # Bilanca stanja ("A) DOLGOROČNA SREDSTVA IN SREDSTVA V UPRAVLJANJU …") in Izkaz prihodkov in odhodkov
 # določenih uporabnikov s centi, brez AOP kod. Postavke se preslikajo na standardni CBK template
@@ -7184,6 +7315,8 @@ def parse_pdf_file(pdf_path, tip_override=None, tip_subjekta_override=None):
         return parse_ocr_fallback_format(pdf_path, tip_override, tip_subjekta_override)
     if _is_edavki_ddd_text(pages_text):
         return parse_edavki_ddd_sp_text(pages_text, tip_override, tip_subjekta_override)
+    if _is_kratek_izkaz_bs_pdf(pages_text):
+        return parse_kratek_izkaz_bs_pdf(pages_text, tip_override, tip_subjekta_override)
     if _is_jolp_ekn_pdf(pages_text):
         return parse_jolp_ekn_pdf(pages_text, tip_override, tip_subjekta_override)
     if _is_aop_konto_pdf(pages_text):
