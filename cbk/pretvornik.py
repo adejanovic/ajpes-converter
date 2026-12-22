@@ -575,7 +575,7 @@ def is_scanned_no_text(pages_text):
 def validate(result):
     if not result.company.name and result.pdf_format not in ("GDZADRUGE", "OCR", "OCR_SCAN", "AJPES_NATIVE_XLS", "OBRACUNI_MEDLETNI", "AJPES_MEDLETNI_1COL_XLSX", "XLSX_BANKE_EUR"):
         result.errors.append("Ime podjetja ni najdeno.")
-    if not result.company.registration_number and result.pdf_format not in ("UPR", "GDZADRUGE", "OCR", "OCR_SCAN", "POROCILO_GD", "VIZIJA", "ZAVOD_MEDLETNI", "AJPES_NATIVE_XLS", "URADNI", "OBRACUNI_MEDLETNI", "BS_IPI_AJPES", "AJPES_1COL", "VASCO_AJPES_1COL", "AJPES_ZAP", "PODATKI_AJPES", "AJPES_MEDLETNI_1COL_XLSX", "NOVA_VERZIJA", "TEKOCE_ZAP", "GD_SLASH_XLSX", "XLSX_BANKE_EUR", "PLAN_1COL_PDF", "PODATEK_TEKOCEGA_PDF", "VELE_BIRO_IPI_PDF", "PODJETJE_OPIS_AOP", "AOP_KONTO", "KRATEK_IZKAZ_BS"):
+    if not result.company.registration_number and result.pdf_format not in ("UPR", "GDZADRUGE", "OCR", "OCR_SCAN", "POROCILO_GD", "VIZIJA", "ZAVOD_MEDLETNI", "AJPES_NATIVE_XLS", "URADNI", "OBRACUNI_MEDLETNI", "BS_IPI_AJPES", "AJPES_1COL", "VASCO_AJPES_1COL", "AJPES_ZAP", "PODATKI_AJPES", "AJPES_MEDLETNI_1COL_XLSX", "NOVA_VERZIJA", "TEKOCE_ZAP", "GD_SLASH_XLSX", "XLSX_BANKE_EUR", "PLAN_1COL_PDF", "PODATEK_TEKOCEGA_PDF", "VELE_BIRO_IPI_PDF", "PODJETJE_OPIS_AOP", "AOP_KONTO", "KRATEK_IZKAZ_BS", "ZAP_VREDNOST"):
         result.errors.append("Matična številka ni najdena.")
     # Preveri 001/055 samo če je to BS datoteka (IPI-only je ok brez njiju)
     def _safe_aop_int(k):
@@ -6996,6 +6996,35 @@ def parse_aop_konto_pdf(pages_text, pages_words, tip_override=None, tip_subjekta
     return validate(result)
 
 
+# ── PARSER: "IZKAZ POSLOVNEGA IZIDA 2026/01.01.2026-30.11.2026" / "BILANCA STANJA …" z AOP kodami in eno kolono "Vrednost" ──
+# (izpis iz knjigovodskega programa: "Zap. <naslov> Vrednost", vrstice "110 A.ČISTI PRIHODKI OD PRODAJE 586.436,27")
+_ZAP_VREDNOST_TITLE = re.compile(r'(IZKAZ POSLOVNEGA IZIDA|BILANCA STANJA)\s+(\d{4})/(\d{1,2}\.\d{1,2}\.\d{4})\s*-\s*(\d{1,2}\.\d{1,2}\.\d{4})', re.I)
+
+def _is_zap_vrednost_pdf(pages_text):
+    t = "\n".join(pages_text[:2])
+    return bool(_ZAP_VREDNOST_TITLE.search(t) and re.search(r'^Zap\..*Vrednost\s*$', t, re.M))
+
+def parse_zap_vrednost_pdf(pages_text, tip_override=None, tip_subjekta_override=None):
+    result = ParseResult(pdf_format="ZAP_VREDNOST")
+    first = pages_text[0]
+    c = CompanyInfo(); c.tip_subjekta = "1"
+    lines = [l.strip() for l in first.split('\n') if l.strip()]
+    if lines: c.name = lines[0]
+    m = _ZAP_VREDNOST_TITLE.search(first)
+    if m: c.period_from, c.period_to = m.group(3), m.group(4)
+    result.company = finalize_company(c, tip_override, tip_subjekta_override)
+    result.subject_type = _subject_type_from_tip_subjekta(result.company.tip_subjekta)
+    line_re = re.compile(r'^(\d{3})\s+\S.*?\s(-?\d{1,3}(?:\.\d{3})*,\d{2})$')
+    for t in pages_text:
+        for ln in t.split('\n'):
+            m = line_re.match(ln.strip())
+            if not m: continue
+            aop = m.group(1)
+            if int(aop) > 189 or aop in result.aop_data: continue   # 200+ so pomožni izračuni programa
+            result.aop_data[aop] = AopEntry(aop=aop, current_year=parse_si(m.group(2)), previous_year=None)
+    return validate(result)
+
+
 # ── PARSER: "Kratek izkaz poslovnega izida" + "Kratka bilanca stanja" (povzetek iz bruto bilance, brez AOP kod) ──
 # Primer: PEKARNA KAUČIČ (Minimax). Postavke se preslikajo na standardni CBK template; podrobnosti, ki jih izpis
 # ne vsebuje (npr. delitev zalog, delitev prihodkov po trgih), ostanejo prazne, vsote pa so izračunane in preverjene.
@@ -7315,6 +7344,8 @@ def parse_pdf_file(pdf_path, tip_override=None, tip_subjekta_override=None):
         return parse_ocr_fallback_format(pdf_path, tip_override, tip_subjekta_override)
     if _is_edavki_ddd_text(pages_text):
         return parse_edavki_ddd_sp_text(pages_text, tip_override, tip_subjekta_override)
+    if _is_zap_vrednost_pdf(pages_text):
+        return parse_zap_vrednost_pdf(pages_text, tip_override, tip_subjekta_override)
     if _is_kratek_izkaz_bs_pdf(pages_text):
         return parse_kratek_izkaz_bs_pdf(pages_text, tip_override, tip_subjekta_override)
     if _is_jolp_ekn_pdf(pages_text):
