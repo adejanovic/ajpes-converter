@@ -7014,13 +7014,21 @@ def parse_zap_vrednost_pdf(pages_text, tip_override=None, tip_subjekta_override=
     if m: c.period_from, c.period_to = m.group(3), m.group(4)
     result.company = finalize_company(c, tip_override, tip_subjekta_override)
     result.subject_type = _subject_type_from_tip_subjekta(result.company.tip_subjekta)
-    line_re = re.compile(r'^(\d{3})\s+\S.*?\s(-?\d{1,3}(?:\.\d{3})*,\d{2})$')
+    # Bilanca stanja ima zaporedne številke vrstic 1–96 (= AOP 001–096, 301 ostane), izkaz pa AOP 110–187.
+    line_re = re.compile(r'^(\d{1,3})\s+\S.*?\s(-?\d{1,3}(?:\.\d{3})*,\d{2})$')
     for t in pages_text:
+        tm = _ZAP_VREDNOST_TITLE.search(t)
+        is_bs = bool(tm and tm.group(1).upper().startswith('BILANCA'))
         for ln in t.split('\n'):
             m = line_re.match(ln.strip())
             if not m: continue
-            aop = m.group(1)
-            if int(aop) > 189 or aop in result.aop_data: continue   # 200+ so pomožni izračuni programa
+            n = int(m.group(1))
+            if is_bs:
+                if not ((1 <= n <= 96) or n == 301): continue      # 100+ so pomožni izračuni programa
+            else:
+                if not (110 <= n <= 189): continue                  # 200+ so pomožni izračuni programa
+            aop = str(n).zfill(3)
+            if aop in result.aop_data: continue
             result.aop_data[aop] = AopEntry(aop=aop, current_year=parse_si(m.group(2)), previous_year=None)
     return validate(result)
 
